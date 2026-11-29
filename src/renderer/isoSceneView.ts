@@ -481,6 +481,37 @@ export function isTallOccludablePropKind(kind: PropKind): boolean {
   return TALL_OCCLUDABLE_PROP_KINDS.has(kind);
 }
 
+const ALT_HIGHLIGHT_PROP_KINDS: ReadonlySet<PropKind> = new Set<PropKind>([
+  'chest',
+  'ground_loot',
+  'slavic_well',
+  'slavic_shrine',
+  'runic_altar',
+  'sarcophagus',
+  'door',
+  'market_stall',
+  'wildflower_patch',
+  'berry_bush',
+  'training_dummy',
+  'arcane_crystal',
+  'travel_signpost',
+  'campfire',
+  'exit_path'
+]);
+
+/**
+ * Returns true if the prop should be highlighted with a golden ground halo and label
+ * when the player holds [Alt] (classic Baldur's Gate / Pillars of Eternity ergonomics).
+ */
+export function isPropHighlightableOnAlt(prop: {
+  interactive?: boolean;
+  kind: PropKind;
+  isOpen?: boolean;
+}): boolean {
+  if (prop.kind === 'ground_loot' && prop.isOpen) return false;
+  return Boolean(prop.interactive) || ALT_HIGHLIGHT_PROP_KINDS.has(prop.kind);
+}
+
 /**
  * Screen-space occlusion check: returns true only when a prop is drawn in front of the actor
  * (propOrderIndex > actorOrderIndex in topological DAG order) AND its sprite bounds overlap
@@ -2514,6 +2545,7 @@ export class IsoSceneView {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
       if (document.querySelector(BLOCKING_MODAL_SELECTOR)) {
         this.keysDown.clear();
+        this.isHighlightAltHeld = false;
         return;
       }
       if (e.key === 'Alt') {
@@ -2545,6 +2577,11 @@ export class IsoSceneView {
         this.isHighlightAltHeld = false;
       }
       this.keysDown.delete(e.key.toLowerCase());
+    }, { signal });
+
+    window.addEventListener('blur', () => {
+      this.isHighlightAltHeld = false;
+      this.keysDown.clear();
     }, { signal });
 
     canvas.addEventListener('contextmenu', (e) => e.preventDefault(), { signal });
@@ -4895,6 +4932,7 @@ export class IsoSceneView {
             this.hoveredWorldTile.y >= prop.y &&
             this.hoveredWorldTile.y < prop.y + prop.sizeY;
 
+          const isAltHighlighted = this.isHighlightAltHeld && isPropHighlightableOnAlt(prop);
           const showInteractiveHint =
             isPropHovered ||
             prop.kind === 'campfire' ||
@@ -4902,14 +4940,15 @@ export class IsoSceneView {
             prop.kind === 'travel_signpost' ||
             (prop.kind === 'market_stall' && !prop.isOpen) ||
             (prop.kind === 'ground_loot' && !prop.isOpen) ||
-            (this.isHighlightAltHeld &&
-              (prop.interactive ||
-                prop.kind === 'chest' ||
-                prop.kind === 'slavic_well' ||
-                prop.kind === 'door' ||
-                prop.kind === 'market_stall' ||
-                prop.kind === 'wildflower_patch' ||
-                prop.kind === 'berry_bush'));
+            isAltHighlighted;
+
+          if (isAltHighlighted && this.bufferMode === 'final_pbr') {
+            const pulse = 0.72 + 0.28 * Math.sin(this.elapsedSeconds * 5.0);
+            this.groundShadowsGraphics
+              .ellipse(scr.x, scr.y, 24, 12)
+              .fill({ color: 0xf5c451, alpha: 0.14 * pulse })
+              .stroke({ color: 0xfde68a, width: 1.5, alpha: 0.78 * pulse });
+          }
 
           if (showInteractiveHint && this.bufferMode !== 'depth_dag') {
             if (prop.kind === 'travel_signpost' && isPropHovered) {
