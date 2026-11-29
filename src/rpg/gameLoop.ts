@@ -91,6 +91,7 @@ export interface ActorEntity {
   dialogueId?: string;
   isMerchant?: boolean;
   patrolPoints?: WorldGridPoint[];
+  shelterPoint?: WorldGridPoint;
   patrolIndex?: number;
   patrolWaitTimer?: number;
   pendingInteractionPropId?: string | null;
@@ -287,6 +288,37 @@ export type EnemyAiAttackDecision =
   | {
       kind: 'stop';
     };
+
+export interface NpcPatrolRoutine {
+  preferShelter: boolean;
+  waitSeconds: number;
+  moveSpeed: number;
+}
+
+/**
+ * Pure helper adjusting NPC patrol cadence & shelter preference based on night/storm atmosphere.
+ * NPCs never disappear from the map (quests stay accessible), but slow down or gather near
+ * campfires / eaves at night or in heavy rain.
+ */
+export function computeNpcPatrolRoutine(
+  ambientLightIntensity: number,
+  weather: WeatherMode
+): NpcPatrolRoutine {
+  const isNight = ambientLightIntensity < 0.45;
+  const isStormy = weather === 'rain' || weather === 'spark_storm';
+  if (isNight || isStormy) {
+    return {
+      preferShelter: true,
+      waitSeconds: isStormy ? 5.4 : 4.6,
+      moveSpeed: 1.65
+    };
+  }
+  return {
+    preferShelter: false,
+    waitSeconds: 2.8,
+    moveSpeed: 2.2
+  };
+}
 
 export class CrpgGameState {
   public map!: IsometricWorldMap;
@@ -4447,31 +4479,39 @@ export class CrpgGameState {
         }
       }
 
+      const routine = computeNpcPatrolRoutine(this.ambientLightIntensity, this.activeWeather);
       if (!npc.isMoving && npc.patrolPoints && npc.patrolPoints.length > 1) {
         npc.patrolWaitTimer = (npc.patrolWaitTimer ?? 1.5) - dtSeconds;
         if (npc.patrolWaitTimer <= 0) {
-          npc.patrolIndex = ((npc.patrolIndex ?? 0) + 1) % npc.patrolPoints.length;
-          const target = npc.patrolPoints[npc.patrolIndex];
-          const path = findPathAStar3D(
-            {
-              width: this.map.width,
-              height: this.map.height,
-              isWalkable: (x, y) =>
-                this.isTileWalkable(x, y, npc.id) &&
-                (x !== this.player.tileX || y !== this.player.tileY),
-              getElevation: (x, y) => this.map.tiles[y][x].z
-            },
-            { x: npc.tileX, y: npc.tileY },
-            target
-          );
-          if (path.length > 1) {
-            npc.path = path.slice(1);
-            npc.isMoving = true;
+          let target: WorldGridPoint;
+          if (routine.preferShelter && npc.shelterPoint) {
+            target = npc.shelterPoint;
+          } else {
+            npc.patrolIndex = ((npc.patrolIndex ?? 0) + 1) % npc.patrolPoints.length;
+            target = npc.patrolPoints[npc.patrolIndex];
           }
-          npc.patrolWaitTimer = 2.8;
+          if (target.x !== npc.tileX || target.y !== npc.tileY) {
+            const path = findPathAStar3D(
+              {
+                width: this.map.width,
+                height: this.map.height,
+                isWalkable: (x, y) =>
+                  this.isTileWalkable(x, y, npc.id) &&
+                  (x !== this.player.tileX || y !== this.player.tileY),
+                getElevation: (x, y) => this.map.tiles[y][x].z
+              },
+              { x: npc.tileX, y: npc.tileY },
+              target
+            );
+            if (path.length > 1) {
+              npc.path = path.slice(1);
+              npc.isMoving = true;
+            }
+          }
+          npc.patrolWaitTimer = routine.waitSeconds;
         }
       }
-      this.updateActorMovement(npc, dtSeconds, 2.2, false);
+      this.updateActorMovement(npc, dtSeconds, routine.moveSpeed, false);
     }
   }
 

@@ -481,6 +481,39 @@ export function isTallOccludablePropKind(kind: PropKind): boolean {
   return TALL_OCCLUDABLE_PROP_KINDS.has(kind);
 }
 
+/**
+ * Returns true if the prop emits soft hearth/chimney smoke (cottages, taverns, smithies, lit campfires).
+ */
+export function isSmokeEmittingProp(prop: { kind: PropKind; isOpen?: boolean }): boolean {
+  if (prop.kind === 'slavic_cottage') return true;
+  if (prop.kind === 'campfire') return prop.isOpen !== false;
+  return false;
+}
+
+/**
+ * Returns true when gliding dark ravens/birds should cross outdoor skies (dawn/day/dusk, non-stormy).
+ */
+export function shouldSpawnAmbientRavens(
+  isOutdoor: boolean,
+  timeOfDay: AmbientTimeOfDay,
+  weather: WeatherMode
+): boolean {
+  if (!isOutdoor) return false;
+  if (timeOfDay === 'noc') return false;
+  return weather !== 'rain' && weather !== 'spark_storm';
+}
+
+/**
+ * Returns true when nocturnal moths should flutter around lit campfires, torches, and lanterns.
+ */
+export function shouldSpawnNocturnalMoths(
+  timeOfDay: AmbientTimeOfDay,
+  weather: WeatherMode
+): boolean {
+  if (weather === 'rain') return false;
+  return timeOfDay === 'noc' || timeOfDay === 'zmierzch';
+}
+
 const ALT_HIGHLIGHT_PROP_KINDS: ReadonlySet<PropKind> = new Set<PropKind>([
   'chest',
   'ground_loot',
@@ -688,8 +721,21 @@ interface FloatingParticle {
   maxLife: number;
   color: number;
   size: number;
-  kind?: 'ember' | 'mote' | 'leaf' | 'firefly' | 'mist' | 'dust';
+  kind?: 'ember' | 'mote' | 'leaf' | 'firefly' | 'mist' | 'dust' | 'smoke' | 'moth';
   phase?: number;
+}
+
+interface AmbientBird {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  wingPhase: number;
+  wingSpeed: number;
+  scale: number;
+  life: number;
+  maxLife: number;
 }
 
 interface SlashArcVfx {
@@ -1030,6 +1076,9 @@ export class IsoSceneView {
   private cachedFireProps: WorldPropEntity[] = [];
   private cachedArcaneProps: WorldPropEntity[] = [];
   private cachedTreeProps: WorldPropEntity[] = [];
+  private cachedSmokeProps: WorldPropEntity[] = [];
+  private readonly ambientBirds: AmbientBird[] = [];
+  private ambientBirdCooldown = 2.5;
   private cachedIsOutdoor = true;
   public timeOfDay: AmbientTimeOfDay = 'dzien';
   public getTelegraphedIntent?: (actorId: string) => string | null;
@@ -2469,6 +2518,8 @@ export class IsoSceneView {
 
   private clearTransientSceneVfx(): void {
     this.particles.length = 0;
+    this.ambientBirds.length = 0;
+    this.ambientBirdCooldown = 2.5;
     this.slashArcs.length = 0;
     this.projectiles.length = 0;
     this.groundDecals.length = 0;
@@ -3031,19 +3082,66 @@ export class IsoSceneView {
         this.cachedTreeProps = this.game.map.props.filter(
           (p) => p.kind === 'ancient_oak' || p.kind === 'pine_tree'
         );
+        this.cachedSmokeProps = this.game.map.props.filter((p) => isSmokeEmittingProp(p));
         this.cachedIsOutdoor = isOutdoorMap(this.game.map);
       }
 
       const fireProps = this.cachedFireProps;
       const arcaneProps = this.cachedArcaneProps;
       const treeProps = this.cachedTreeProps;
+      const smokeProps = this.cachedSmokeProps;
       const px = this.game.player.x;
       const py = this.game.player.y;
       const mapW = this.game.map.width;
       const mapH = this.game.map.height;
 
       const roll = Math.random();
-      if (fireProps.length > 0 && roll < 0.38) {
+      if (smokeProps.length > 0 && roll < 0.14) {
+        // Soft hearth & chimney smoke rising gently from cottages, taverns, smithies, and lit campfires
+        const sp = smokeProps[Math.floor(Math.random() * smokeProps.length)];
+        if (isSmokeEmittingProp(sp)) {
+          const isCampfire = sp.kind === 'campfire';
+          this.particles.push({
+            x: sp.x + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.25 : 0.4),
+            y: sp.y + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.25 : 0.4),
+            z: sp.z + (isCampfire ? 0.55 : 2.95),
+            vx: 0.12 + Math.random() * 0.14,
+            vy: -0.05 + (Math.random() - 0.5) * 0.08,
+            vz: 0.42 + Math.random() * 0.24,
+            life: 0,
+            maxLife: 3.0 + Math.random() * 1.8,
+            color: isCampfire ? 0xcbd5e1 : 0xd6d3d1,
+            size: isCampfire ? 5.5 + Math.random() * 3.0 : 7.5 + Math.random() * 4.5,
+            kind: 'smoke',
+            phase: Math.random() * Math.PI * 2
+          });
+        }
+      } else if (
+        fireProps.length > 0 &&
+        shouldSpawnNocturnalMoths(this.timeOfDay, this.game.activeWeather) &&
+        roll < 0.24
+      ) {
+        // Tiny nocturnal moths fluttering softly around lit campfires & torches
+        const fp = fireProps[Math.floor(Math.random() * fireProps.length)];
+        if (fp.isOpen) {
+          const ang = Math.random() * Math.PI * 2;
+          const rad = 0.25 + Math.random() * 0.55;
+          this.particles.push({
+            x: fp.x + 0.5 + Math.cos(ang) * rad,
+            y: fp.y + 0.5 + Math.sin(ang) * rad,
+            z: fp.z + (fp.kind === 'campfire' ? 0.65 : 2.35) + (Math.random() - 0.5) * 0.3,
+            vx: (Math.random() - 0.5) * 0.45,
+            vy: (Math.random() - 0.5) * 0.45,
+            vz: (Math.random() - 0.5) * 0.18,
+            life: 0,
+            maxLife: 2.0 + Math.random() * 1.8,
+            color: 0xfef3c7,
+            size: 1.5 + Math.random() * 0.7,
+            kind: 'moth',
+            phase: Math.random() * Math.PI * 2
+          });
+        }
+      } else if (fireProps.length > 0 && roll < 0.44) {
         // Crackling sparks & embers rising from campfires / torches
         const p = fireProps[Math.floor(Math.random() * fireProps.length)];
         if (p.isOpen) {
@@ -3208,12 +3306,72 @@ export class IsoSceneView {
         p.x += p.vx * dt;
         p.y += p.vy * dt;
         p.z += p.vz * dt;
+      } else if (p.kind === 'smoke') {
+        const ph = (p.phase ?? 0) + p.life * 1.3;
+        p.x += (p.vx + Math.sin(ph) * 0.14) * dt;
+        p.y += (p.vy + Math.cos(ph * 0.85) * 0.08) * dt;
+        p.z += p.vz * dt;
+      } else if (p.kind === 'moth') {
+        const ph = (p.phase ?? 0) + p.life * 6.4;
+        p.x += (p.vx + Math.cos(ph) * 0.55) * dt;
+        p.y += (p.vy + Math.sin(ph * 1.2) * 0.55) * dt;
+        p.z += (p.vz + Math.sin(ph * 1.7) * 0.22) * dt;
       } else {
         p.vx += Math.sin(p.life * 7.5 + p.y * 2.5) * 0.06 * dt;
         p.vy += Math.cos(p.life * 7.5 + p.x * 2.5) * 0.06 * dt;
         p.x += p.vx * dt;
         p.y += p.vy * dt;
         p.z += p.vz * dt;
+      }
+    }
+
+    // Gliding dark ravens/birds crossing outdoor skies during dawn/day/dusk
+    if (!this.reducedMotion) {
+      const canSpawnBirds = shouldSpawnAmbientRavens(
+        this.cachedIsOutdoor,
+        this.timeOfDay,
+        this.game.activeWeather
+      );
+      if (canSpawnBirds && this.ambientBirds.length < 3) {
+        this.ambientBirdCooldown -= dt;
+        if (this.ambientBirdCooldown <= 0) {
+          this.ambientBirdCooldown = 5.5 + Math.random() * 6.5;
+          const mapW = this.game.map.width;
+          const mapH = this.game.map.height;
+          const fromLeft = Math.random() < 0.5;
+          const startX = fromLeft ? -1.5 : mapW + 1.5;
+          const startY = Math.max(1, Math.min(mapH - 2, this.game.player.y + (Math.random() - 0.5) * 14));
+          const speed = 1.85 + Math.random() * 0.95;
+          const angle = (fromLeft ? 0 : Math.PI) + (Math.random() - 0.5) * 0.45;
+          this.ambientBirds.push({
+            x: startX,
+            y: startY,
+            z: 4.8 + Math.random() * 1.8,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            wingPhase: Math.random() * Math.PI * 2,
+            wingSpeed: 5.5 + Math.random() * 2.2,
+            scale: 0.85 + Math.random() * 0.35,
+            life: 0,
+            maxLife: 16 + Math.random() * 6
+          });
+        }
+      }
+      for (let i = this.ambientBirds.length - 1; i >= 0; i--) {
+        const b = this.ambientBirds[i];
+        b.life += dt;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        b.wingPhase += b.wingSpeed * dt;
+        if (
+          b.life >= b.maxLife ||
+          b.x < -4 ||
+          b.x > this.game.map.width + 4 ||
+          b.y < -4 ||
+          b.y > this.game.map.height + 4
+        ) {
+          this.ambientBirds.splice(i, 1);
+        }
       }
     }
 
@@ -5855,6 +6013,18 @@ export class IsoSceneView {
           this.lightingOverlayGraphics
             .circle(scrP.x, scrP.y, p.size)
             .fill({ color: p.color, alpha: envelope * 0.26 });
+        } else if (p.kind === 'smoke') {
+          const expand = 0.85 + lifeRatio * 1.45;
+          const smokeAlpha = envelope * (1 - lifeRatio * 0.35) * 0.14;
+          const drift = Math.sin((p.phase ?? 0) + p.life * 1.4) * 3.5;
+          this.lightingOverlayGraphics
+            .ellipse(scrP.x + drift, scrP.y, p.size * expand, p.size * expand * 0.65)
+            .fill({ color: p.color, alpha: smokeAlpha });
+        } else if (p.kind === 'moth') {
+          const flutter = 0.65 + 0.35 * Math.abs(Math.sin((p.phase ?? 0) + p.life * 14));
+          this.lightingOverlayGraphics
+            .ellipse(scrP.x, scrP.y, p.size * 1.35 * flutter, p.size * 0.7)
+            .fill({ color: p.color, alpha: envelope * 0.78 });
         } else {
           const alpha = envelope * 0.82;
           // Inner bright spark core
@@ -5866,6 +6036,33 @@ export class IsoSceneView {
             .circle(scrP.x, scrP.y, p.size)
             .fill({ color: p.color, alpha: alpha * 0.65 });
         }
+      }
+
+      // 4b. Render Gliding Ambient Ravens (ground shadow + flapping silhouette)
+      for (const b of this.ambientBirds) {
+        const bx = Math.max(0, Math.min(mapW - 1, Math.floor(b.x)));
+        const by = Math.max(0, Math.min(mapH - 1, Math.floor(b.y)));
+        const groundZ = this.game.map.tiles[by]?.[bx]?.z ?? 0;
+        const rotB = toRotatedContinuous(b.x, b.y, mapW, mapH, this.rotation);
+        const scrShadow = gridToScreen(rotB.rx, rotB.ry, groundZ);
+        const scrBird = gridToScreen(rotB.rx, rotB.ry, b.z);
+        const edgeFade = Math.min(1, b.life / 1.2, (b.maxLife - b.life) / 1.2);
+        const span = 10.5 * b.scale;
+        const flap = Math.sin(b.wingPhase) * 4.5 * b.scale;
+
+        // Soft drifting bird shadow on terrain
+        this.lightingOverlayGraphics
+          .ellipse(scrShadow.x + 8, scrShadow.y + 4, span * 0.85, span * 0.36)
+          .fill({ color: 0x090b10, alpha: edgeFade * 0.14 });
+
+        // Dark raven silhouette (V-wings + sleek body)
+        this.lightingOverlayGraphics
+          .moveTo(scrBird.x - span, scrBird.y - flap)
+          .quadraticCurveTo(scrBird.x - span * 0.4, scrBird.y - 3.5 * b.scale, scrBird.x, scrBird.y)
+          .quadraticCurveTo(scrBird.x + span * 0.4, scrBird.y - 3.5 * b.scale, scrBird.x + span, scrBird.y - flap)
+          .stroke({ color: 0x111318, width: 2.2 * b.scale, alpha: edgeFade * 0.82 })
+          .ellipse(scrBird.x, scrBird.y + 0.5, 3.0 * b.scale, 1.5 * b.scale)
+          .fill({ color: 0x111318, alpha: edgeFade * 0.88 });
       }
     }
 
