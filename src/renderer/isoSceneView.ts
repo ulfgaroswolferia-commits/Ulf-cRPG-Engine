@@ -1003,6 +1003,7 @@ export class IsoSceneView {
   public timeOfDay: AmbientTimeOfDay = 'dzien';
   public getTelegraphedIntent?: (actorId: string) => string | null;
   public getActorStatuses?: (actorId: string) => readonly string[];
+  public onWeatherFlash?: (kind: 'thunder' | 'spark') => void;
   private readonly reducedMotion: boolean =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
@@ -3241,6 +3242,7 @@ export class IsoSceneView {
         if (this.nextLightningCooldown <= 0) {
           this.lightningFlashIntensity = weather === 'rain' ? 0.16 : 0.14;
           this.nextLightningCooldown = 8.0 + Math.random() * 8.0;
+          this.onWeatherFlash?.(weather === 'rain' ? 'thunder' : 'spark');
         }
       }
       if (weather === 'rain' && this.rainRipples.length < 18 && Math.random() < dt * 22) {
