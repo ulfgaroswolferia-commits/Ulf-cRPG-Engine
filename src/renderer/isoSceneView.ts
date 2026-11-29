@@ -454,6 +454,86 @@ export function isOutdoorMap(map: {
   return totalCount > 0 && outdoorCount / totalCount >= 0.2;
 }
 
+const TALL_OCCLUDABLE_PROP_KINDS: ReadonlySet<PropKind> = new Set<PropKind>([
+  'wall_block',
+  'pillar',
+  'pine_tree',
+  'ancient_oak',
+  'dead_tree',
+  'ranger_tent',
+  'slavic_cottage',
+  'market_stall',
+  'slavic_shrine',
+  'slavic_well',
+  'watchtower',
+  'rock_cliff',
+  'dungeon_support',
+  'dungeon_column',
+  'school_banner'
+]);
+
+/**
+ * Returns true if the prop kind is tall enough to meaningfully occlude an actor behind it
+ * (trees, buildings, gates, towers, pillars, cliffs, wagons, tents).
+ */
+export function isTallOccludablePropKind(kind: PropKind): boolean {
+  return TALL_OCCLUDABLE_PROP_KINDS.has(kind);
+}
+
+/**
+ * Screen-space occlusion check: returns true only when a prop is drawn in front of the actor
+ * (propOrderIndex > actorOrderIndex in topological DAG order) AND its sprite bounds overlap
+ * the actor's vertical body silhouette.
+ */
+export function doesPropSpriteOccludeActor(
+  propRect: { left: number; right: number; top: number; bottom: number },
+  actorScreen: { x: number; y: number },
+  propOrderIndex: number,
+  actorOrderIndex: number
+): boolean {
+  if (propOrderIndex <= actorOrderIndex) return false;
+  const actorLeft = actorScreen.x - 16;
+  const actorRight = actorScreen.x + 16;
+  const actorTop = actorScreen.y - 68;
+  const actorBottom = actorScreen.y - 6;
+  return (
+    propRect.left < actorRight &&
+    propRect.right > actorLeft &&
+    propRect.top < actorBottom &&
+    propRect.bottom > actorTop
+  );
+}
+
+/**
+ * Smooth frame-rate independent alpha transition for tall-prop occlusion fade.
+ */
+export function stepOcclusionAlpha(
+  currentAlpha: number,
+  occluded: boolean,
+  dt: number,
+  occludedAlpha = 0.36
+): number {
+  const target = occluded ? occludedAlpha : 1.0;
+  if (Math.abs(target - currentAlpha) < 0.005) return target;
+  const lerp = 1.0 - Math.exp(-10.0 * Math.max(0.001, dt));
+  return currentAlpha + (target - currentAlpha) * lerp;
+}
+
+/**
+ * Returns true if a screen-space point falls outside the comfortable central deadzone
+ * of the viewport (used to decide whether combat camera should pan toward an active enemy).
+ */
+export function isScreenPointOutsideCameraDeadzone(
+  screenX: number,
+  screenY: number,
+  viewportW: number,
+  viewportH: number
+): boolean {
+  const cx = viewportW * 0.5;
+  const cy = viewportH * 0.53;
+  return Math.abs(screenX - cx) > viewportW * 0.28 || Math.abs(screenY - cy) > viewportH * 0.25;
+}
+
 interface FloatingParticle {
   x: number;
   y: number;
@@ -662,6 +742,14 @@ export class IsoSceneView {
   public activeEdgeDirection: EdgePanDirection | null = null;
   public forcedEdgeDirection: EdgePanDirection | null = null;
   public targetZoom = 1.0;
+  private zoomAnchorX: number | null = null;
+  private zoomAnchorY: number | null = null;
+  private dialogueFocusActorId: string | null = null;
+  private preDialogueZoom: number | null = null;
+  private combatFocusActorId: string | null = null;
+  private lastFrameDt = 1 / 60;
+  private readonly propOcclusionAlpha = new Map<string, number>();
+  private frameOcclusionTargets: Array<{ x: number; y: number; orderIndex: number }> = [];
   private cameraVelX = 0;
   private cameraVelY = 0;
   private isManualCameraPanning = false;
@@ -930,19 +1018,23 @@ export class IsoSceneView {
         if (this.screenShakeTimer > 0) {
           this.screenShakeTimer = Math.max(0, this.screenShakeTimer - dt);
         }
+        this.lastFrameDt = dt;
         const viewportW = this.app.screen?.width || window.innerWidth || 1280;
         const viewportH = this.app.screen?.height || window.innerHeight || 720;
 
-        // Smooth frame-rate independent zoom transition centered on screen
+        // Smooth frame-rate independent zoom transition anchored under mouse cursor (or screen center)
         if (Math.abs(this.targetZoom - this.zoom) > 0.001) {
           const prevZoom = this.zoom;
           const zoomLerp = 1.0 - Math.exp(-12.0 * dt);
           this.zoom += (this.targetZoom - this.zoom) * zoomLerp;
           const zoomRatio = this.zoom / prevZoom;
-          const cx = viewportW * 0.5;
-          const cy = viewportH * 0.53;
+          const cx = this.zoomAnchorX ?? viewportW * 0.5;
+          const cy = this.zoomAnchorY ?? viewportH * 0.53;
           this.cameraOffsetX = cx - (cx - this.cameraOffsetX) * zoomRatio;
           this.cameraOffsetY = cy - (cy - this.cameraOffsetY) * zoomRatio;
+        } else if (this.zoomAnchorX !== null || this.zoomAnchorY !== null) {
+          this.zoomAnchorX = null;
+          this.zoomAnchorY = null;
         }
 
         const prevMapId = this.game.map.id;
@@ -983,7 +1075,7 @@ export class IsoSceneView {
         this.handleKeyboardCameraPan(dt);
         this.stepCameraEdgePan(dt, viewportW, viewportH);
 
-        // 3. Smooth camera follow lerp when following player hero
+        // 3. Smooth camera follow lerp (dialogue focus → active combat enemy with deadzone → player hero)
         if (
           !this.isDraggingCamera &&
           !this.activeEdgeDirection &&
@@ -999,12 +1091,61 @@ export class IsoSceneView {
             this.rotation
           );
           const pScr = gridToScreen(pRot.rx, pRot.ry, this.game.player.z);
-          const targetCamX = viewportW * 0.5 - pScr.x * this.zoom;
-          const targetCamY = viewportH * 0.53 - pScr.y * this.zoom;
+          let focusWorldX = pScr.x;
+          let focusWorldY = pScr.y;
+          let focusScreenYOffset = 0;
+          let followSpeed = this.game.player.isMoving ? 9.0 : 6.5;
+
+          // Priority 1: Dialogue camera focus (midpoint between hero and speaker, lifted slightly above dialogue bar)
+          if (this.dialogueFocusActorId) {
+            const partner = this.game.npcs.find((a) => a.id === this.dialogueFocusActorId);
+            if (partner) {
+              const nRot = toRotatedContinuous(partner.x, partner.y, mapW, mapH, this.rotation);
+              const nScr = gridToScreen(nRot.rx, nRot.ry, partner.z);
+              focusWorldX = (pScr.x + nScr.x) * 0.5;
+              focusWorldY = (pScr.y + nScr.y) * 0.5;
+              focusScreenYOffset = -viewportH * 0.05;
+              followSpeed = 5.5;
+            }
+          } else if (
+            this.game.combatState.active &&
+            this.game.combatState.activeTurnActorId &&
+            this.game.combatState.activeTurnActorId !== this.game.player.id
+          ) {
+            // Priority 2: Turn-based combat enemy focus (only when enemy is outside central safe deadzone)
+            const activeEnemy = this.game.npcs.find(
+              (a) => a.id === this.game.combatState.activeTurnActorId
+            );
+            if (activeEnemy) {
+              const eRot = toRotatedContinuous(
+                activeEnemy.x,
+                activeEnemy.y,
+                mapW,
+                mapH,
+                this.rotation
+              );
+              const eScr = gridToScreen(eRot.rx, eRot.ry, activeEnemy.z);
+              const enemyScreenX = this.cameraOffsetX + eScr.x * this.zoom;
+              const enemyScreenY = this.cameraOffsetY + eScr.y * this.zoom;
+              if (
+                this.combatFocusActorId === activeEnemy.id ||
+                isScreenPointOutsideCameraDeadzone(enemyScreenX, enemyScreenY, viewportW, viewportH)
+              ) {
+                this.combatFocusActorId = activeEnemy.id;
+                focusWorldX = eScr.x;
+                focusWorldY = eScr.y;
+                followSpeed = 5.5;
+              }
+            }
+          } else if (this.combatFocusActorId !== null) {
+            this.combatFocusActorId = null;
+          }
+
+          const targetCamX = viewportW * 0.5 - focusWorldX * this.zoom;
+          const targetCamY = viewportH * 0.53 + focusScreenYOffset - focusWorldY * this.zoom;
 
           const dist = Math.hypot(targetCamX - this.cameraOffsetX, targetCamY - this.cameraOffsetY);
           if (dist > 0.6) {
-            const followSpeed = this.game.player.isMoving ? 9.0 : 6.5;
             const followLerp = 1.0 - Math.exp(-followSpeed * dt);
             this.cameraOffsetX += (targetCamX - this.cameraOffsetX) * followLerp;
             this.cameraOffsetY += (targetCamY - this.cameraOffsetY) * followLerp;
@@ -1025,6 +1166,44 @@ export class IsoSceneView {
         }
       }
     });
+  }
+
+  /**
+   * Smoothly focuses camera on the midpoint between the hero and a dialogue speaker
+   * with a subtle +12% zoom-in, then restores the player's previous zoom when cleared (null).
+   */
+  public setDialogueCameraFocus(actorIdOrSpeaker: string | null): void {
+    if (!actorIdOrSpeaker) {
+      this.dialogueFocusActorId = null;
+      if (this.preDialogueZoom !== null) {
+        this.zoomAnchorX = null;
+        this.zoomAnchorY = null;
+        this.targetZoom = this.preDialogueZoom;
+        this.preDialogueZoom = null;
+      }
+      return;
+    }
+
+    const query = actorIdOrSpeaker.trim().toLowerCase();
+    const matched =
+      this.game.npcs.find((a) => a.id.toLowerCase() === query) ??
+      this.game.npcs.find((a) => {
+        const name = (a.recipe?.name ?? '').toLowerCase();
+        return name.length > 0 && (name === query || name.includes(query) || query.includes(name));
+      });
+
+    if (!matched || matched.id === this.game.player.id) {
+      return;
+    }
+
+    if (this.preDialogueZoom === null) {
+      this.preDialogueZoom = this.targetZoom;
+    }
+    this.dialogueFocusActorId = matched.id;
+    this.zoomAnchorX = null;
+    this.zoomAnchorY = null;
+    this.isManualCameraPanning = false;
+    this.targetZoom = Math.min(1.85, Number((this.preDialogueZoom * 1.12).toFixed(2)));
   }
 
   public rotateCamera(deltaSteps: 1 | -1): void {
@@ -2092,6 +2271,8 @@ export class IsoSceneView {
     this.slashArcs.length = 0;
     this.shockwaves.length = 0;
     this.propReactions.clear();
+    this.propOcclusionAlpha.clear();
+    this.combatFocusActorId = null;
     this.knownOpenChestIds.clear();
     this.deathCollapseTimers.clear();
     this.dodgeTimers.clear();
@@ -2197,6 +2378,9 @@ export class IsoSceneView {
       (e) => {
         if (document.querySelector(BLOCKING_MODAL_SELECTOR)) return;
         e.preventDefault();
+        const rect = canvas.getBoundingClientRect();
+        this.zoomAnchorX = e.clientX - rect.left;
+        this.zoomAnchorY = e.clientY - rect.top;
         const factor = e.deltaY < 0 ? 1.15 : 0.87;
         this.targetZoom = Math.min(1.85, Math.max(0.55, Number((this.targetZoom * factor).toFixed(2))));
         if (this.activeTool !== 'interact') {
@@ -4059,7 +4243,7 @@ export class IsoSceneView {
             this.sortedObjectLayer.addChild(glowGfx);
           }
 
-          // Apply X-Ray Wall Cutaway if wall occludes the player character!
+          // Apply smooth X-Ray Wall Cutaway & Tall-Prop Occluding Fade (trees, buildings, gates, towers)
           const selfBox: DepthBox3D = {
             id: prop.id,
             rxMin: fp.rx,
@@ -4071,8 +4255,43 @@ export class IsoSceneView {
             occludesVision: prop.blocksSight && (!prop.isOpen || prop.kind !== 'door')
           };
 
-          if (this.game.wallCutawayEnabled && shouldApplyWallCutaway(selfBox, pBox)) {
-            sp.alpha = 0.34;
+          const wallCutaway =
+            this.game.wallCutawayEnabled && shouldApplyWallCutaway(selfBox, pBox);
+          let tallPropOccludes = false;
+          if (
+            !wallCutaway &&
+            this.frameOcclusionTargets.length > 0 &&
+            isTallOccludablePropKind(prop.kind)
+          ) {
+            const sprW = texPair.albedo.width * Math.abs(finalScaleX);
+            const sprH = texPair.albedo.height * Math.abs(finalScaleY);
+            const propLeft = sp.position.x - sprW * texPair.anchorX;
+            const propTop = sp.position.y - sprH * texPair.anchorY;
+            const propRect = {
+              left: propLeft,
+              right: propLeft + sprW,
+              top: propTop,
+              bottom: propTop + sprH
+            };
+            for (const target of this.frameOcclusionTargets) {
+              if (doesPropSpriteOccludeActor(propRect, target, orderIndex, target.orderIndex)) {
+                tallPropOccludes = true;
+                break;
+              }
+            }
+          }
+
+          const isOccluding = wallCutaway || tallPropOccludes;
+          const prevOccAlpha = this.propOcclusionAlpha.get(prop.id) ?? 1.0;
+          if (isOccluding || prevOccAlpha < 0.999) {
+            const nextAlpha = stepOcclusionAlpha(prevOccAlpha, isOccluding, this.lastFrameDt, 0.36);
+            if (nextAlpha >= 0.999 && !isOccluding) {
+              this.propOcclusionAlpha.delete(prop.id);
+              sp.alpha = 1.0;
+            } else {
+              this.propOcclusionAlpha.set(prop.id, nextAlpha);
+              sp.alpha = nextAlpha;
+            }
           }
 
           const fovFactor = this.game.fogOfWarEnabled
@@ -5019,6 +5238,28 @@ export class IsoSceneView {
     }
 
     const sortedNodes = sortEntitiesTopological(renderables);
+    // Collect DAG order & screen positions of actors that trigger tall-prop occluding fade (hero + active combatant)
+    this.frameOcclusionTargets = [];
+    const activeTurnId =
+      this.game.combatState.active &&
+      this.game.combatState.activeTurnActorId &&
+      this.game.combatState.activeTurnActorId !== this.game.player.id
+        ? this.game.combatState.activeTurnActorId
+        : null;
+    for (let i = 0; i < sortedNodes.length; i++) {
+      const node = sortedNodes[i];
+      if (node.id === this.game.player.id) {
+        const pScrOcc = gridToScreen(playerRot.rx, playerRot.ry, this.game.player.z);
+        this.frameOcclusionTargets.push({ x: pScrOcc.x, y: pScrOcc.y, orderIndex: i });
+      } else if (activeTurnId && node.id === activeTurnId) {
+        const activeActor = this.game.npcs.find((a) => a.id === activeTurnId);
+        if (activeActor) {
+          const aRot = toRotatedContinuous(activeActor.x, activeActor.y, mapW, mapH, this.rotation);
+          const aScr = gridToScreen(aRot.rx, aRot.ry, activeActor.z);
+          this.frameOcclusionTargets.push({ x: aScr.x, y: aScr.y, orderIndex: i });
+        }
+      }
+    }
     for (let i = 0; i < sortedNodes.length; i++) {
       sortedNodes[i].render(i, sortedNodes.length, playerDepthBox);
     }
