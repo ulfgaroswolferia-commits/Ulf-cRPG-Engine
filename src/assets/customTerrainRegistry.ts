@@ -126,9 +126,26 @@ export function sampleCustomTerrainWorldUv(
   const w11 = tx * ty;
 
   const rgba = buf.rgba;
-  out.r = Math.round(rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11);
-  out.g = Math.round(rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11);
-  out.b = Math.round(rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11);
+  let r = rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11;
+  let g = rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11;
+  let b = rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11;
+
+  // Harmonize extreme dark/bright painterly terrain albedos under dawn/night PBR lighting
+  if (buf.terrain === 'forest_soil') {
+    // Lift crushed humus shadows so damp soil, twigs, and moss stay readable at dawn/dusk
+    r = Math.min(255, r * 1.24 + 16);
+    g = Math.min(255, g * 1.24 + 15);
+    b = Math.min(255, b * 1.18 + 11);
+  } else if (buf.terrain === 'mossy_cobble') {
+    // Slightly warm and ground bright grey cobblestones so they blend naturally with dirt courtyards
+    r = r * 0.88;
+    g = g * 0.87;
+    b = b * 0.83;
+  }
+
+  out.r = Math.round(r);
+  out.g = Math.round(g);
+  out.b = Math.round(b);
 
   const lL = sampleLum(rgba, buf.width, buf.height, x0 - 1, y0);
   const lR = sampleLum(rgba, buf.width, buf.height, x0 + 1, y0);

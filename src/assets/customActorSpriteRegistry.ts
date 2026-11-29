@@ -5,6 +5,7 @@ export interface CustomActorLookup {
   name?: string;
   title?: string;
   isPlayer?: boolean;
+  mainHand?: string;
 }
 
 export interface CustomActorSpriteSpec {

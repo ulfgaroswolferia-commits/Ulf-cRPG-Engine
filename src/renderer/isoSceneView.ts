@@ -1883,7 +1883,8 @@ export class IsoSceneView {
       id: actor.id,
       name: actor.recipe?.name,
       title: actor.recipe?.title,
-      isPlayer: actor.id === this.game.player.id
+      isPlayer: actor.id === this.game.player.id,
+      mainHand: actor.recipe?.equipment?.mainHand ?? undefined
     });
     if (!spec) return null;
     const orientation = resolveActorSpriteOrientation(rotDir, spec.defaultFacing ?? 'right');
