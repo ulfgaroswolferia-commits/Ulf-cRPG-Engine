@@ -534,6 +534,65 @@ export function isScreenPointOutsideCameraDeadzone(
   return Math.abs(screenX - cx) > viewportW * 0.28 || Math.abs(screenY - cy) > viewportH * 0.25;
 }
 
+export type CombatAttackVfxKind = 'slash' | 'thrust' | 'claw' | 'projectile';
+export type GroundDecalKind = 'blood' | 'ichor' | 'ash';
+
+/**
+ * Determines the weapon/creature attack VFX style from attacker equipment, creature type, and distance.
+ */
+export function resolveCombatAttackVfxKind(
+  attacker: { id?: string; name?: string; mainHand?: string | null; x: number; y: number },
+  target: { x: number; y: number }
+): CombatAttackVfxKind {
+  const weapon = (attacker.mainHand ?? '').toLowerCase();
+  const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
+  if (/bow|kusza|luk|łuk|sling/.test(weapon) || dist > 1.85) {
+    return 'projectile';
+  }
+  if (/staff|spear|wloczn|włóczn|pike|halberd/.test(weapon)) {
+    return 'thrust';
+  }
+  const identity = `${attacker.id ?? ''} ${attacker.name ?? ''}`.toLowerCase();
+  if (/wilk|basior|pies|ogar|dzik|odyniec|zmija|żmij|utopiec|skrzat|biesek/.test(identity)) {
+    return 'claw';
+  }
+  return 'slash';
+}
+
+/**
+ * Selects grounded dark-Slavic battle decal type for an actor (blood, swamp ichor, or spectral ash).
+ */
+export function resolveActorDecalKind(actor: { id?: string; name?: string }): GroundDecalKind {
+  const identity = `${actor.id ?? ''} ${actor.name ?? ''}`.toLowerCase();
+  if (/upior|upiór|zmora|zjawa|widmo|blednik|błędnik|ognik/.test(identity)) {
+    return 'ash';
+  }
+  if (/utopiec|topielec|wodnik|zmija|żmij/.test(identity)) {
+    return 'ichor';
+  }
+  return 'blood';
+}
+
+/**
+ * Computes screen-space position and tangent angle along a subtle ballistic arrow arc.
+ */
+export function computeProjectileArcPoint(
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  progress: number,
+  arcHeightPx = 18
+): { x: number; y: number; angle: number } {
+  const t = Math.max(0, Math.min(1, progress));
+  const x = startX + (endX - startX) * t;
+  const linearY = startY + (endY - startY) * t;
+  const y = linearY - 4 * arcHeightPx * t * (1 - t);
+  const dx = endX - startX;
+  const dy = (endY - startY) - 4 * arcHeightPx * (1 - 2 * t);
+  return { x, y, angle: Math.atan2(dy, dx) };
+}
+
 interface FloatingParticle {
   x: number;
   y: number;
@@ -560,6 +619,31 @@ interface SlashArcVfx {
   maxLife: number;
   color: number;
   widthScale?: number;
+  style?: 'slash' | 'thrust' | 'claw';
+}
+
+interface ProjectileVfx {
+  startX: number;
+  startY: number;
+  startZ: number;
+  targetX: number;
+  targetY: number;
+  targetZ: number;
+  life: number;
+  flightDuration: number;
+  stickDuration: number;
+  color: number;
+  stuckAngle?: number;
+}
+
+interface GroundDecalVfx {
+  x: number;
+  y: number;
+  z: number;
+  kind: GroundDecalKind;
+  radius: number;
+  alpha: number;
+  seed: number;
 }
 
 interface ShockwaveRingVfx {
@@ -805,7 +889,14 @@ export class IsoSceneView {
   private cachedHoverPath: PathStepNode[] = [];
   private readonly particles: FloatingParticle[] = [];
   private readonly slashArcs: SlashArcVfx[] = [];
+  private readonly projectiles: ProjectileVfx[] = [];
+  private readonly groundDecals: GroundDecalVfx[] = [];
   private readonly shockwaves: ShockwaveRingVfx[] = [];
+  private readonly hitFlashTimers = new Map<
+    string,
+    { life: number; maxLife: number; color: number }
+  >();
+  private readonly footstepDustCooldowns = new Map<string, number>();
   private readonly propReactions = new Map<
     string,
     { kind: PropReactionKind; life: number; maxLife: number }
@@ -863,22 +954,52 @@ export class IsoSceneView {
 
     this.unsubscribeCombatAttack = this.game.addCombatAttackListener((evt) => {
       const impact = classifyCombatImpact(evt.outcome);
+      const vfxKind = resolveCombatAttackVfxKind(
+        {
+          id: evt.attacker.id,
+          name: evt.attacker.recipe?.name,
+          mainHand: evt.attacker.recipe?.equipment?.mainHand,
+          x: evt.attacker.x,
+          y: evt.attacker.y
+        },
+        { x: evt.target.x, y: evt.target.y }
+      );
+      const emitAttackStrike = (color: number, widthScale: number, isMiss: boolean): void => {
+        if (vfxKind === 'projectile') {
+          const missOffsetX = isMiss ? (Math.random() - 0.5) * 0.55 : 0;
+          const missOffsetY = isMiss ? (Math.random() - 0.5) * 0.55 : 0;
+          this.spawnProjectileVfx(
+            evt.attacker.x,
+            evt.attacker.y,
+            evt.attacker.z,
+            evt.target.x + missOffsetX,
+            evt.target.y + missOffsetY,
+            evt.target.z,
+            color,
+            isMiss ? 4.0 : 0
+          );
+        } else {
+          this.spawnSlashArc(
+            evt.attacker.x,
+            evt.attacker.y,
+            evt.target.x,
+            evt.target.y,
+            color,
+            evt.attacker.z,
+            evt.target.z,
+            widthScale,
+            vfxKind
+          );
+        }
+      };
+
       if (impact === 'dodge') {
         this.triggerDodgeSidestep(
           evt.target.id,
           evt.target.x - evt.attacker.x,
           evt.target.y - evt.attacker.y
         );
-        this.spawnSlashArc(
-          evt.attacker.x,
-          evt.attacker.y,
-          evt.target.x,
-          evt.target.y,
-          0x94a3b8,
-          evt.attacker.z,
-          evt.target.z,
-          0.65
-        );
+        emitAttackStrike(0x94a3b8, 0.65, true);
         return;
       }
 
@@ -889,18 +1010,16 @@ export class IsoSceneView {
         this.triggerScreenShake(95, 2.2);
         this.spawnParrySparks(evt.target.x, evt.target.y, evt.target.z + 0.85);
         this.spawnShockwaveRing(evt.target.x, evt.target.y, evt.target.z, 24, 0xd4af37);
-        this.spawnSlashArc(
-          evt.attacker.x,
-          evt.attacker.y,
-          evt.target.x,
-          evt.target.y,
-          0xe2c275,
-          evt.attacker.z,
-          evt.target.z,
-          0.95
-        );
+        this.hitFlashTimers.set(evt.target.id, { life: 0, maxLife: 0.11, color: 0xdbeafe });
+        emitAttackStrike(0xe2c275, 0.95, false);
         return;
       }
+
+      const targetDead = evt.target.combat ? !evt.target.combat.isAlive : false;
+      const decalKind = resolveActorDecalKind({
+        id: evt.target.id,
+        name: evt.target.recipe?.name
+      });
 
       if (impact === 'critical') {
         if (!this.reducedMotion) {
@@ -914,17 +1033,10 @@ export class IsoSceneView {
           true,
           evt.outcome.mitigatedByArmor > 0
         );
+        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.35 : 1.05);
+        this.hitFlashTimers.set(evt.target.id, { life: 0, maxLife: 0.14, color: 0xffe08a });
         this.spawnShockwaveRing(evt.target.x, evt.target.y, evt.target.z, 34, 0xd97706);
-        this.spawnSlashArc(
-          evt.attacker.x,
-          evt.attacker.y,
-          evt.target.x,
-          evt.target.y,
-          0xf5c451,
-          evt.attacker.z,
-          evt.target.z,
-          1.45
-        );
+        emitAttackStrike(0xf5c451, 1.45, false);
         return;
       }
 
@@ -940,16 +1052,11 @@ export class IsoSceneView {
         false,
         evt.outcome.mitigatedByArmor > 0
       );
-      this.spawnSlashArc(
-        evt.attacker.x,
-        evt.attacker.y,
-        evt.target.x,
-        evt.target.y,
-        0xdbe4ee,
-        evt.attacker.z,
-        evt.target.z,
-        1.0
-      );
+      if (targetDead || evt.outcome.damageDealt >= 6) {
+        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.25 : 0.78);
+      }
+      this.hitFlashTimers.set(evt.target.id, { life: 0, maxLife: 0.1, color: 0xfff2e0 });
+      emitAttackStrike(0xdbe4ee, 1.0, false);
     });
   }
 
@@ -2269,7 +2376,11 @@ export class IsoSceneView {
   private clearTransientSceneVfx(): void {
     this.particles.length = 0;
     this.slashArcs.length = 0;
+    this.projectiles.length = 0;
+    this.groundDecals.length = 0;
     this.shockwaves.length = 0;
+    this.hitFlashTimers.clear();
+    this.footstepDustCooldowns.clear();
     this.propReactions.clear();
     this.propOcclusionAlpha.clear();
     this.combatFocusActorId = null;
@@ -3034,6 +3145,40 @@ export class IsoSceneView {
       }
     }
 
+    for (let i = this.projectiles.length - 1; i >= 0; i--) {
+      const pr = this.projectiles[i];
+      pr.life += dt;
+      if (pr.life >= pr.flightDuration + pr.stickDuration) {
+        this.projectiles.splice(i, 1);
+      }
+    }
+
+    for (const [actorId, flash] of this.hitFlashTimers) {
+      flash.life += dt;
+      if (flash.life >= flash.maxLife) {
+        this.hitFlashTimers.delete(actorId);
+      }
+    }
+
+    // Footstep dust puffs beneath running hero & NPCs
+    if (!this.reducedMotion) {
+      const movingActors = [this.game.player, ...this.game.npcs];
+      for (const actor of movingActors) {
+        const prevCd = this.footstepDustCooldowns.get(actor.id) ?? 0;
+        if (actor.isMoving && (!actor.combat || actor.combat.isAlive)) {
+          const nextCd = prevCd - dt;
+          if (nextCd <= 0) {
+            this.spawnFootstepDust(actor.x, actor.y, actor.z, 2);
+            this.footstepDustCooldowns.set(actor.id, 0.24);
+          } else {
+            this.footstepDustCooldowns.set(actor.id, nextCd);
+          }
+        } else if (prevCd > 0) {
+          this.footstepDustCooldowns.set(actor.id, Math.max(0, prevCd - dt));
+        }
+      }
+    }
+
     // Track chest openings for automatic 'pop' reaction & clear stale map caches
     for (const prop of this.game.map.props) {
       if (prop.kind === 'chest') {
@@ -3184,6 +3329,85 @@ export class IsoSceneView {
       dirX,
       dirY
     });
+    const actor =
+      actorId === this.game.player.id
+        ? this.game.player
+        : this.game.npcs.find((a) => a.id === actorId);
+    if (actor) {
+      this.spawnFootstepDust(actor.x, actor.y, actor.z, 5);
+    }
+  }
+
+  public spawnProjectileVfx(
+    fromX: number,
+    fromY: number,
+    startZ: number,
+    toX: number,
+    toY: number,
+    targetZ: number,
+    color = 0xe2e8f0,
+    stickDuration = 0
+  ): void {
+    this.projectiles.push({
+      startX: fromX,
+      startY: fromY,
+      startZ,
+      targetX: toX,
+      targetY: toY,
+      targetZ,
+      life: 0,
+      flightDuration: 0.18,
+      stickDuration,
+      color
+    });
+  }
+
+  public spawnGroundDecal(
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+    kind: GroundDecalKind,
+    scale = 1.0
+  ): void {
+    this.groundDecals.push({
+      x: worldX + (Math.random() - 0.5) * 0.35,
+      y: worldY + (Math.random() - 0.5) * 0.35,
+      z: worldZ,
+      kind,
+      radius: (10 + Math.random() * 5) * scale,
+      alpha: kind === 'ash' ? 0.34 : 0.42 + Math.random() * 0.14,
+      seed: Math.random() * 100
+    });
+    if (this.groundDecals.length > 45) {
+      this.groundDecals.shift();
+    }
+  }
+
+  private spawnFootstepDust(worldX: number, worldY: number, worldZ: number, count: number): void {
+    const tx = Math.floor(worldX);
+    const ty = Math.floor(worldY);
+    const tile = this.game.map.tiles[ty]?.[tx];
+    const isWater = tile?.terrain === 'abyss_water';
+    const isStone =
+      tile?.terrain === 'mossy_cobble' ||
+      tile?.terrain === 'dungeon_stone' ||
+      tile?.terrain === 'sanctum_marble';
+    const color = isWater ? 0xa5d8ff : isStone ? 0x9ca3af : 0x9c8b73;
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x: worldX + (Math.random() - 0.5) * 0.28,
+        y: worldY + (Math.random() - 0.5) * 0.28,
+        z: worldZ + 0.05,
+        vx: (Math.random() - 0.5) * 0.65,
+        vy: (Math.random() - 0.5) * 0.65,
+        vz: 0.25 + Math.random() * 0.35,
+        life: 0,
+        maxLife: 0.32 + Math.random() * 0.18,
+        color,
+        size: isWater ? 1.8 : 2.2 + Math.random() * 1.4,
+        kind: 'dust'
+      });
+    }
   }
 
   public spawnShockwaveRing(
@@ -3278,7 +3502,8 @@ export class IsoSceneView {
     color = 0xedf2f7,
     startZ = 0,
     targetZ = 0,
-    widthScale = 1
+    widthScale = 1,
+    style: 'slash' | 'thrust' | 'claw' = 'slash'
   ): void {
     this.slashArcs.push({
       startX: fromX,
@@ -3288,9 +3513,10 @@ export class IsoSceneView {
       targetY: toY,
       targetZ,
       life: 0,
-      maxLife: 0.18,
+      maxLife: style === 'thrust' ? 0.15 : 0.18,
       color,
-      widthScale
+      widthScale,
+      style
     });
   }
 
@@ -3428,6 +3654,40 @@ export class IsoSceneView {
     this.lightingOverlayGraphics.clear();
 
     const { width: mapW, height: mapH } = this.game.map;
+
+    // Persistent dark-Slavic battle ground decals (blood, swamp ichor, spectral ash) beneath shadows & actors
+    if (this.bufferMode === 'final_pbr' && this.groundDecals.length > 0) {
+      const decalGfx = this.groundShadowsGraphics;
+      for (const d of this.groundDecals) {
+        const rotD = toRotatedContinuous(d.x, d.y, mapW, mapH, this.rotation);
+        const scrD = gridToScreen(rotD.rx, rotD.ry, d.z);
+        const outerCol = d.kind === 'ichor' ? 0x244225 : d.kind === 'ash' ? 0x8ca4ba : 0x5b1111;
+        const innerCol = d.kind === 'ichor' ? 0x162b17 : d.kind === 'ash' ? 0x5b6f82 : 0x3a0a0a;
+        decalGfx
+          .ellipse(scrD.x, scrD.y, d.radius, d.radius * 0.5)
+          .fill({ color: outerCol, alpha: d.alpha * 0.72 })
+          .ellipse(
+            scrD.x + Math.sin(d.seed) * d.radius * 0.25,
+            scrD.y + Math.cos(d.seed) * d.radius * 0.12,
+            d.radius * 0.62,
+            d.radius * 0.31
+          )
+          .fill({ color: innerCol, alpha: d.alpha * 0.85 });
+        // 2 organic satellite droplets
+        for (let k = 1; k <= 2; k++) {
+          const ang = d.seed * 1.7 + k * 2.3;
+          const dist = d.radius * (0.78 + k * 0.22);
+          decalGfx
+            .ellipse(
+              scrD.x + Math.cos(ang) * dist,
+              scrD.y + Math.sin(ang) * dist * 0.5,
+              d.radius * 0.24,
+              d.radius * 0.12
+            )
+            .fill({ color: outerCol, alpha: d.alpha * 0.68 });
+        }
+      }
+    }
     const { width: rotW, height: rotH } = getRotatedDimensions(mapW, mapH, this.rotation);
     const useNormalTex = this.bufferMode === 'normal_map';
     const screenLights = this.buildScreenSpaceLights();
@@ -4938,11 +5198,14 @@ export class IsoSceneView {
           sp.scale.set(actorScaleX * texScale * customMirrorSign, actorScaleY * texScale);
           sp.rotation = actorRotation;
 
+          const activeFlash = this.hitFlashTimers.get(actor.id);
           if (this.bufferMode === 'depth_dag') {
             const t = orderIndex / Math.max(1, totalCount - 1);
             sp.tint = ((Math.round(55 + t * 200) << 16) | (220 << 8) | 120);
           } else if (isDead) {
             sp.tint = 0x6e7683;
+          } else if (activeFlash) {
+            sp.tint = activeFlash.color;
           } else if (
             actor.hitRecoilTimer &&
             actor.hitRecoilTimer > (actor.hitRecoilMaxTimer || 0.18) * 0.45
@@ -5362,7 +5625,7 @@ export class IsoSceneView {
       this.sortedObjectLayer.addChild(swGfx);
     }
 
-    // 6. Render Slash Arc Trails (Dynamic weapon blade trails)
+    // 6. Render Slash / Thrust / Claw Weapon Trails
     for (const arc of this.slashArcs) {
       const rotStart = toRotatedContinuous(arc.startX, arc.startY, mapW, mapH, this.rotation);
       const rotEnd = toRotatedContinuous(arc.targetX, arc.targetY, mapW, mapH, this.rotation);
@@ -5370,22 +5633,122 @@ export class IsoSceneView {
       const scrEnd = gridToScreen(rotEnd.rx, rotEnd.ry, arc.targetZ);
       const progress = Math.max(0, Math.min(1, arc.life / arc.maxLife));
       const alpha = Math.sin(progress * Math.PI) * 0.95;
-      const midX = (scrStart.x + scrEnd.x) * 0.5;
-      const midY = (scrStart.y + scrEnd.y) * 0.5 - 24;
       const wScale = arc.widthScale ?? 1;
+      const style = arc.style ?? 'slash';
 
       const slashGfx = this.displayPool.graphics();
-      // Outer colored swing blade
-      slashGfx
-        .moveTo(scrStart.x, scrStart.y - 18)
-        .quadraticCurveTo(midX, midY - 12, scrEnd.x, scrEnd.y - 18)
-        .stroke({ color: arc.color, width: 4.8 * wScale * (1 - progress * 0.4), alpha });
-      // Inner glowing white core
-      slashGfx
-        .moveTo(scrStart.x, scrStart.y - 18)
-        .quadraticCurveTo(midX, midY - 12, scrEnd.x, scrEnd.y - 18)
-        .stroke({ color: 0xffffff, width: 2.2 * wScale * (1 - progress * 0.4), alpha: alpha * 0.95 });
+      if (style === 'thrust') {
+        // Directional spear/polearm piercing streak along strike vector
+        const sx = scrStart.x;
+        const sy = scrStart.y - 22;
+        const ex = scrEnd.x;
+        const ey = scrEnd.y - 22;
+        const tipX = sx + (ex - sx) * Math.min(1, progress * 1.45);
+        const tipY = sy + (ey - sy) * Math.min(1, progress * 1.45);
+        const tailT = Math.max(0, progress * 1.1 - 0.35);
+        const tailX = sx + (ex - sx) * tailT;
+        const tailY = sy + (ey - sy) * tailT;
+        slashGfx
+          .moveTo(tailX, tailY)
+          .lineTo(tipX, tipY)
+          .stroke({ color: arc.color, width: 4.4 * wScale * (1 - progress * 0.35), alpha })
+          .moveTo(tailX, tailY)
+          .lineTo(tipX, tipY)
+          .stroke({ color: 0xffffff, width: 1.9 * wScale * (1 - progress * 0.35), alpha: alpha * 0.95 });
+      } else if (style === 'claw') {
+        // Triple beast claw rakes across target
+        const dx = scrEnd.x - scrStart.x;
+        const dy = scrEnd.y - scrStart.y;
+        const len = Math.hypot(dx, dy) || 1;
+        const nx = -dy / len;
+        const ny = dx / len;
+        const midX = (scrStart.x + scrEnd.x) * 0.5;
+        const midY = (scrStart.y + scrEnd.y) * 0.5 - 20;
+        for (const offset of [-6, 0, 6]) {
+          const ox = nx * offset;
+          const oy = ny * offset;
+          slashGfx
+            .moveTo(scrEnd.x - (dx / len) * 14 + ox, scrEnd.y - 24 - (dy / len) * 14 + oy)
+            .quadraticCurveTo(midX + ox, midY + oy, scrEnd.x + (dx / len) * 12 + ox, scrEnd.y - 12 + (dy / len) * 12 + oy)
+            .stroke({ color: arc.color, width: 2.6 * wScale * (1 - progress * 0.35), alpha });
+        }
+      } else {
+        const midX = (scrStart.x + scrEnd.x) * 0.5;
+        const midY = (scrStart.y + scrEnd.y) * 0.5 - 24;
+        // Outer colored swing blade
+        slashGfx
+          .moveTo(scrStart.x, scrStart.y - 18)
+          .quadraticCurveTo(midX, midY - 12, scrEnd.x, scrEnd.y - 18)
+          .stroke({ color: arc.color, width: 4.8 * wScale * (1 - progress * 0.4), alpha });
+        // Inner glowing white core
+        slashGfx
+          .moveTo(scrStart.x, scrStart.y - 18)
+          .quadraticCurveTo(midX, midY - 12, scrEnd.x, scrEnd.y - 18)
+          .stroke({ color: 0xffffff, width: 2.2 * wScale * (1 - progress * 0.4), alpha: alpha * 0.95 });
+      }
       this.sortedObjectLayer.addChild(slashGfx);
+    }
+
+    // 7. Render Ballistic Arrows / Bolts (with air trail and brief ground stick on miss)
+    for (const pr of this.projectiles) {
+      const rotStart = toRotatedContinuous(pr.startX, pr.startY, mapW, mapH, this.rotation);
+      const rotEnd = toRotatedContinuous(pr.targetX, pr.targetY, mapW, mapH, this.rotation);
+      const scrStart = gridToScreen(rotStart.rx, rotStart.ry, pr.startZ);
+      const scrEnd = gridToScreen(rotEnd.rx, rotEnd.ry, pr.targetZ);
+      const inFlight = pr.life < pr.flightDuration;
+      const prGfx = this.displayPool.graphics();
+
+      if (inFlight) {
+        const t = pr.life / Math.max(0.01, pr.flightDuration);
+        const arcH = Math.min(28, 10 + Math.hypot(scrEnd.x - scrStart.x, scrEnd.y - scrStart.y) * 0.08);
+        const head = computeProjectileArcPoint(scrStart.x, scrStart.y - 26, scrEnd.x, scrEnd.y - 22, t, arcH);
+        const tail = computeProjectileArcPoint(
+          scrStart.x,
+          scrStart.y - 26,
+          scrEnd.x,
+          scrEnd.y - 22,
+          Math.max(0, t - 0.28),
+          arcH
+        );
+        const cosA = Math.cos(head.angle);
+        const sinA = Math.sin(head.angle);
+        // Subtle white air streak
+        prGfx
+          .moveTo(tail.x, tail.y)
+          .lineTo(head.x, head.y)
+          .stroke({ color: 0xf8fafc, width: 1.8, alpha: 0.52 });
+        // Wooden arrow shaft + steel tip + pale fletching
+        prGfx
+          .moveTo(head.x - cosA * 14, head.y - sinA * 14)
+          .lineTo(head.x, head.y)
+          .stroke({ color: 0x5c3d24, width: 2.2, alpha: 0.95 })
+          .moveTo(head.x, head.y)
+          .lineTo(head.x + cosA * 4, head.y + sinA * 4)
+          .stroke({ color: 0xe2e8f0, width: 2.6, alpha: 0.98 })
+          .moveTo(head.x - cosA * 14, head.y - sinA * 14)
+          .lineTo(head.x - cosA * 17 - sinA * 3, head.y - sinA * 17 + cosA * 3)
+          .moveTo(head.x - cosA * 14, head.y - sinA * 14)
+          .lineTo(head.x - cosA * 17 + sinA * 3, head.y - sinA * 17 - cosA * 3)
+          .stroke({ color: 0xe5e7eb, width: 1.4, alpha: 0.9 });
+      } else if (pr.stickDuration > 0) {
+        const stickElapsed = pr.life - pr.flightDuration;
+        const fade = stickElapsed > pr.stickDuration - 1.0 ? Math.max(0, pr.stickDuration - stickElapsed) : 1.0;
+        const impactAngle = Math.atan2(scrEnd.y - scrStart.y, scrEnd.x - scrStart.x);
+        const cosA = Math.cos(impactAngle);
+        const sinA = Math.sin(impactAngle);
+        const tipX = scrEnd.x;
+        const tipY = scrEnd.y - 2;
+        const backX = tipX - cosA * 12;
+        const backY = tipY - sinA * 6 - 10;
+        prGfx
+          .moveTo(tipX, tipY)
+          .lineTo(backX, backY)
+          .stroke({ color: 0x5c3d24, width: 2.0, alpha: 0.85 * fade })
+          .moveTo(backX, backY)
+          .lineTo(backX - cosA * 3 - 2, backY - 3)
+          .stroke({ color: 0xd1d5db, width: 1.5, alpha: 0.8 * fade });
+      }
+      this.sortedObjectLayer.addChild(prGfx);
     }
 
     this.displayPool.endFrame();
