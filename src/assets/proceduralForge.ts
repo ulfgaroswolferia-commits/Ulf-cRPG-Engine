@@ -2,6 +2,11 @@ import { ELEVATION_STEP_PX, TILE_HEIGHT, TILE_WIDTH } from '../core/isoMath';
 import { PropKind, TileTerrainType } from '../core/worldMap';
 import { RGBAColor } from '../rpg/characterData';
 import {
+  getCustomTerrainBuffer,
+  sampleCustomTerrainWorldUv,
+  type CustomTerrainSample
+} from './customTerrainRegistry';
+import {
   generateGlionoxForestTilePbr,
   getGlionoxBushPbr,
   getGlionoxStumpPbr,
@@ -193,28 +198,38 @@ function enhanceNormalsFromAlbedoRelief(
 }
 
 const tileCache = new Map<string, SynthesizedPbrBufferPair>();
+const scratchCustomSample: CustomTerrainSample = { r: 0, g: 0, b: 0, nx: 0, ny: 0 };
+
+export function clearProceduralTileCache(): void {
+  tileCache.clear();
+}
 
 /**
  * Generates an isometric 2:1 tile sprite with sculpted Voronoi stonework, multi-layered grass blades,
  * wildflowers, water ripples, and 3D extruded cliff rock faces.
+ * When a seamless painterly ground texture is registered for `terrain`, samples it in continuous
+ * 4x4 world-space UV coordinates so adjacent tiles have zero grid seams.
  */
 export function generateTilePbrBuffers(
   terrain: TileTerrainType,
   elevationSteps = 1,
   variant = 0
 ): SynthesizedPbrBufferPair {
+  const customTerrain = getCustomTerrainBuffer(terrain);
+
   if (
-    terrain === 'forest_grass' ||
-    terrain === 'forest_soil' ||
-    terrain === 'dirt_path' ||
-    terrain === 'abyss_water'
+    !customTerrain &&
+    (terrain === 'forest_grass' ||
+      terrain === 'forest_soil' ||
+      terrain === 'dirt_path' ||
+      terrain === 'abyss_water')
   ) {
     const glionoxTile = generateGlionoxForestTilePbr(terrain, elevationSteps, variant);
     if (glionoxTile) return glionoxTile;
   }
 
-  const vNorm = ((variant % 4) + 4) % 4;
-  const key = `${terrain}_z${elevationSteps}_v${vNorm}`;
+  const vNorm = customTerrain ? ((variant % 16) + 16) % 16 : ((variant % 4) + 4) % 4;
+  const key = `${terrain}_z${elevationSteps}_v${vNorm}_ct${customTerrain ? 1 : 0}`;
   const cached = tileCache.get(key);
   if (cached) return cached;
 
@@ -291,7 +306,19 @@ export function generateTilePbrBuffers(
         let pixelRoughness = roughness;
         let pixelMetallic = metallic;
 
-        if (terrain === 'forest_grass' || terrain === 'forest_soil') {
+        if (customTerrain) {
+          const sample = sampleCustomTerrainWorldUv(
+            customTerrain,
+            vNorm,
+            u,
+            v,
+            scratchCustomSample
+          );
+          pixelColor = { r: sample.r, g: sample.g, b: sample.b };
+          shade = 1.0;
+          nx = sample.nx;
+          ny = sample.ny;
+        } else if (terrain === 'forest_grass' || terrain === 'forest_soil') {
           const patch = fbm((u + vNorm * 0.7) * 4.5, (v + vNorm * 0.4) * 4.5, 3);
           if (patch > 0.56) {
             pixelColor =
@@ -391,8 +418,8 @@ export function generateTilePbrBuffers(
     }
   }
 
-  // 1B. Overlay Individual Painterly Grass Blades & Wildflowers on Forest Grass
-  if (terrain === 'forest_grass' || terrain === 'forest_soil') {
+  // 1B. Overlay Individual Procedural Grass Blades & Wildflowers on Forest Grass (only when no custom painterly texture is active)
+  if (!customTerrain && (terrain === 'forest_grass' || terrain === 'forest_soil')) {
     const bladeCount = terrain === 'forest_grass' ? 150 : 65;
     for (let i = 0; i < bladeCount; i++) {
       const rx = hash2D(i * 13.7, elevationSteps + 1.3);

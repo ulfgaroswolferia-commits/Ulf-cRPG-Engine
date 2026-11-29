@@ -21,10 +21,25 @@ import {
   preloadGlionoxForestAssets
 } from '../assets/glionoxAtlas';
 import {
+  clearProceduralTileCache,
   generatePropPbrBuffers,
   generateTilePbrBuffers,
   SynthesizedPbrBufferPair
 } from '../assets/proceduralForge';
+import {
+  clearCustomActorSprites,
+  registerCustomActorSprite,
+  resolveActorSpriteOrientation,
+  resolveCustomActorSprite,
+  type CustomActorSpriteSpec
+} from '../assets/customActorSpriteRegistry';
+import {
+  getCustomTerrainBuffer,
+  getCustomTerrainPatchIndex,
+  registerCustomTerrainTexture,
+  resolveCustomTerrainTextureUrl,
+  setCustomTerrainBuffer
+} from '../assets/customTerrainRegistry';
 import {
   clearTerrainTransitionCache,
   computeReachableTilesBfs,
@@ -55,6 +70,7 @@ import {
 } from '../core/isoMath';
 import {
   CameraRotation,
+  Direction8,
   getRotatedDimensions,
   rotateDirection8,
   rotateFootprint,
@@ -160,6 +176,16 @@ export function resolvePropVisualTransform(
 
 export const BLOCKING_MODAL_SELECTOR =
   '.character-backdrop, .credits-modal-backdrop, .dialogue-backdrop, .combat-confirm-backdrop, .combat-report-modal-backdrop, .item-details-backdrop, .ostrze-overlay';
+
+export {
+  clearCustomActorSprites,
+  registerCustomActorSprite,
+  registerCustomTerrainTexture,
+  resolveActorSpriteOrientation,
+  resolveCustomActorSprite,
+  resolveCustomTerrainTextureUrl,
+  type CustomActorSpriteSpec
+};
 
 export interface CustomPropSpriteSpec {
   id?: string;
@@ -663,6 +689,9 @@ export class IsoSceneView {
   private readonly propTextureCache = new Map<string, DualPbrTexturePair>();
   private readonly customPropImageCache = new Map<string, DualPbrTexturePair>();
   private readonly customPropLoadingUrls = new Set<string>();
+  private readonly customActorImageCache = new Map<string, DualPbrTexturePair>();
+  private readonly customActorLoadingUrls = new Set<string>();
+  private readonly customTerrainLoading = new Set<TileTerrainType>();
   public explorationAttackMode = false;
   public hitStopTimer = 0;
   private readonly characterTextureCache = new Map<string, CharacterDualFrameTextures>();
@@ -1650,12 +1679,61 @@ export class IsoSceneView {
     return entry;
   }
 
+  private ensureCustomTerrainTextureLoaded(terrain: TileTerrainType): void {
+    if (getCustomTerrainBuffer(terrain) || this.customTerrainLoading.has(terrain)) {
+      return;
+    }
+    const url = resolveCustomTerrainTextureUrl(terrain);
+    if (!url || typeof Image === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+    this.customTerrainLoading.add(terrain);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        if (this.isDestroyed) return;
+        const size = Math.max(64, Math.min(512, img.naturalWidth || 512));
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, size, size);
+        const imgData = ctx.getImageData(0, 0, size, size);
+        setCustomTerrainBuffer(terrain, imgData.data, size, size);
+
+        clearProceduralTileCache();
+        clearTerrainTransitionCache();
+        for (const pair of this.tileTextureCache.values()) {
+          pair.albedo.destroy(true);
+          pair.normalMat.destroy(true);
+        }
+        this.tileTextureCache.clear();
+        for (const pair of this.transitionTextureCache.values()) {
+          pair.albedo.destroy(true);
+          pair.normalMat.destroy(true);
+        }
+        this.transitionTextureCache.clear();
+        this.cachedFloorStaticKey = '';
+      } finally {
+        this.customTerrainLoading.delete(terrain);
+      }
+    };
+    img.onerror = () => {
+      this.customTerrainLoading.delete(terrain);
+    };
+    img.src = url;
+  }
+
   private getTileTexturePair(
     terrain: TileTerrainType,
     z: number,
     variant = 0
   ): DualPbrTexturePair {
-    const key = `${terrain}_z${z}_v${variant}`;
+    this.ensureCustomTerrainTextureLoaded(terrain);
+    const hasCustom = Boolean(getCustomTerrainBuffer(terrain));
+    const key = `${terrain}_z${z}_v${variant}_ct${hasCustom ? 1 : 0}`;
     const existing = this.tileTextureCache.get(key);
     if (existing) return existing;
 
@@ -1676,7 +1754,9 @@ export class IsoSceneView {
     kind: TerrainTransitionKind,
     variant = 0
   ): DualPbrTexturePair {
-    const key = `${terrain}_${slot}_${kind}_v${variant}`;
+    this.ensureCustomTerrainTextureLoaded(terrain);
+    const hasCustom = Boolean(getCustomTerrainBuffer(terrain));
+    const key = `${terrain}_${slot}_${kind}_v${variant}_ct${hasCustom ? 1 : 0}`;
     const existing = this.transitionTextureCache.get(key);
     if (existing) return existing;
 
@@ -1707,6 +1787,123 @@ export class IsoSceneView {
     };
     this.microFoliageTextureCache.set(vNorm, pair);
     return pair;
+  }
+
+  private loadCustomActorImageTexture(
+    url: string,
+    targetHeightPx: number,
+    anchorX: number,
+    anchorY: number,
+    keyOutWhiteBackground: boolean
+  ): void {
+    const cacheKey = `${url}|${targetHeightPx}|${anchorX}|${anchorY}`;
+    if (this.customActorImageCache.has(cacheKey) || this.customActorLoadingUrls.has(cacheKey)) {
+      return;
+    }
+    if (typeof Image === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+    this.customActorLoadingUrls.add(cacheKey);
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (this.isDestroyed) {
+        this.customActorLoadingUrls.delete(cacheKey);
+        return;
+      }
+      try {
+        const targetH = Math.max(48, Math.min(320, Math.round(targetHeightPx)));
+        const aspect = (img.naturalWidth || targetH) / Math.max(1, img.naturalHeight || targetH);
+        const targetW = Math.max(48, Math.round(targetH * aspect));
+
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        const imgData = ctx.getImageData(0, 0, targetW, targetH);
+        const px = imgData.data;
+        if (keyOutWhiteBackground) {
+          keyOutWhiteBackgroundRgba(px, targetW, targetH);
+        }
+
+        // Synthesize lightweight Sobel luminance normal map for dynamic PBR lighting
+        const normalRGBA = new Uint8ClampedArray(targetW * targetH * 4);
+        const lum = new Float32Array(targetW * targetH);
+        for (let i = 0; i < targetW * targetH; i++) {
+          lum[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
+        }
+        for (let y = 0; y < targetH; y++) {
+          for (let x = 0; x < targetW; x++) {
+            const i = y * targetW + x;
+            const i4 = i * 4;
+            if (px[i4 + 3] < 10) {
+              normalRGBA[i4 + 3] = 0;
+              continue;
+            }
+            const lL = lum[y * targetW + Math.max(0, x - 1)];
+            const lR = lum[y * targetW + Math.min(targetW - 1, x + 1)];
+            const lU = lum[Math.max(0, y - 1) * targetW + x];
+            const lD = lum[Math.min(targetH - 1, y + 1) * targetW + x];
+            const nx = Math.max(-1, Math.min(1, (lL - lR) * 2.2));
+            const ny = Math.max(-1, Math.min(1, (lU - lD) * 2.2 - 0.18));
+            normalRGBA[i4] = Math.round((nx * 0.5 + 0.5) * 255);
+            normalRGBA[i4 + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+            normalRGBA[i4 + 2] = 205;
+            normalRGBA[i4 + 3] = px[i4 + 3];
+          }
+        }
+
+        this.customActorImageCache.set(cacheKey, {
+          albedo: rgbaBufferToTexture(px, targetW, targetH),
+          normalMat: rgbaBufferToTexture(normalRGBA, targetW, targetH),
+          anchorX,
+          anchorY
+        });
+      } finally {
+        this.customActorLoadingUrls.delete(cacheKey);
+      }
+    };
+    img.onerror = () => {
+      this.customActorLoadingUrls.delete(cacheKey);
+    };
+    img.src = url;
+  }
+
+  private getCustomActorTexturePair(
+    actor: ActorEntity,
+    rotDir: Direction8
+  ): { pair: DualPbrTexturePair; mirrorX: boolean } | null {
+    const spec = resolveCustomActorSprite({
+      id: actor.id,
+      name: actor.recipe?.name,
+      title: actor.recipe?.title,
+      isPlayer: actor.id === this.game.player.id
+    });
+    if (!spec) return null;
+    const orientation = resolveActorSpriteOrientation(rotDir, spec.defaultFacing ?? 'right');
+    const url = orientation.view === 'back' && spec.backUrl ? spec.backUrl : spec.frontUrl;
+    const targetH = spec.targetHeightPx ?? 84;
+    const anchorX = spec.anchorX ?? 0.5;
+    const anchorY = spec.anchorY ?? 0.88;
+    const cacheKey = `${url}|${targetH}|${anchorX}|${anchorY}`;
+    const loaded = this.customActorImageCache.get(cacheKey);
+    if (loaded) {
+      return { pair: loaded, mirrorX: orientation.mirrorX };
+    }
+    this.loadCustomActorImageTexture(
+      url,
+      targetH,
+      anchorX,
+      anchorY,
+      spec.keyOutWhiteBackground === true
+    );
+    return null;
   }
 
   private loadCustomPropImageTexture(spec: CustomPropSpriteSpec): void {
@@ -1874,6 +2071,13 @@ export class IsoSceneView {
     }
     this.customPropImageCache.clear();
     this.customPropLoadingUrls.clear();
+    for (const pair of this.customActorImageCache.values()) {
+      pair.albedo.destroy(true);
+      pair.normalMat.destroy(true);
+    }
+    this.customActorImageCache.clear();
+    this.customActorLoadingUrls.clear();
+    this.customTerrainLoading.clear();
     const prevStatic = this.floorStaticLayer.removeChildren();
     for (const ch of prevStatic) ch.destroy();
     this.cachedFloorStaticKey = '';
@@ -2450,7 +2654,7 @@ export class IsoSceneView {
           this.particles.push({
             x: p.x + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.45 : 0.22),
             y: p.y + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.45 : 0.22),
-            z: p.z + (isCampfire ? 0.35 : 1.35),
+            z: p.z + (isCampfire ? 0.35 : 2.55),
             vx: (Math.random() - 0.5) * 0.35,
             vy: (Math.random() - 0.5) * 0.35,
             vz: 0.85 + Math.random() * 0.75,
@@ -3209,6 +3413,7 @@ export class IsoSceneView {
             continue;
           }
 
+          const hasCustomTerrain = Boolean(getCustomTerrainBuffer(cell.terrain));
           const variantCount =
             cell.terrain === 'forest_grass' ||
             cell.terrain === 'dirt_path' ||
@@ -3216,7 +3421,9 @@ export class IsoSceneView {
             cell.terrain === 'abyss_water'
               ? 8
               : 4;
-          const tileVariant = getWorldTileVariant(cell.x, cell.y, variantCount);
+          const tileVariant = hasCustomTerrain
+            ? getCustomTerrainPatchIndex(cell.x, cell.y)
+            : getWorldTileVariant(cell.x, cell.y, variantCount);
           const texPair = this.getTileTexturePair(cell.terrain, cell.z, tileVariant);
           const tileTex = useNormalTex ? texPair.normalMat : texPair.albedo;
           const sprite = canCacheStaticFloor ? new Sprite(tileTex) : this.displayPool.sprite(tileTex);
@@ -3277,14 +3484,15 @@ export class IsoSceneView {
           if (this.organicTerrainBlending && this.bufferMode !== 'depth_dag') {
             const transitions = this.cachedTransitionsByTile[ry * rotW + rx];
             if (transitions && transitions.length > 0) {
-              const transVariant = getWorldTileVariant(cell.x, cell.y, 4);
+              const transVariantDefault = getWorldTileVariant(cell.x, cell.y, 4);
+              const worldPatchIdx = getCustomTerrainPatchIndex(cell.x, cell.y);
               for (let ti = 0; ti < transitions.length; ti++) {
                 const tr = transitions[ti];
                 const trTex = this.getTransitionTexturePair(
                   tr.terrain,
                   tr.slot,
                   tr.kind,
-                  transVariant
+                  getCustomTerrainBuffer(tr.terrain) ? worldPatchIdx : transVariantDefault
                 );
                 const trTexture = useNormalTex ? trTex.normalMat : trTex.albedo;
                 const trSprite = canCacheStaticFloor
@@ -3772,7 +3980,12 @@ export class IsoSceneView {
                 prop.kind === 'watchtower' ||
                 prop.kind === 'rock_cliff' ||
                 prop.kind === 'slavic_cottage' ||
-                prop.kind === 'wall_block';
+                prop.kind === 'wall_block' ||
+                prop.kind === 'school_banner' ||
+                prop.kind === 'travel_signpost' ||
+                prop.kind === 'slavic_shrine' ||
+                prop.kind === 'slavic_well' ||
+                prop.kind === 'training_dummy';
 
               if (isTall) {
                 let sdx = -16;
@@ -3913,8 +4126,8 @@ export class IsoSceneView {
             (prop.kind === 'campfire' || prop.kind === 'torch_sconce')
           ) {
             const isCampfire = prop.kind === 'campfire';
-            const flameBaseY = isCampfire ? scr.y - 6 : scr.y - 52;
-            const flameRadius = isCampfire ? 10.5 : 6.0;
+            const flameBaseY = isCampfire ? scr.y - 6 : scr.y - 59;
+            const flameRadius = isCampfire ? 10.5 : 6.8;
             const phase = prop.x * 1.7 + prop.y * 2.3;
             const t = this.reducedMotion ? 0 : this.elapsedSeconds;
             const flicker1 = Math.sin(t * 9.5 + phase) * 2.6;
@@ -4461,22 +4674,38 @@ export class IsoSceneView {
             }
           }
 
-          const charTex = this.getCharacterTextures(actor);
           const rotDir = rotateDirection8(actor.direction, this.rotation);
-          const frameIdx =
-            isHovering && !isDead && !this.reducedMotion
-              ? Math.floor(this.elapsedSeconds * 5.2) % 4
-              : actor.animFrame % 4;
-          const tex = useNormalTex
-            ? charTex.normalFrames[rotDir][frameIdx]
-            : charTex.albedoFrames[rotDir][frameIdx];
+          const customActor = this.getCustomActorTexturePair(actor, rotDir);
+          let tex: Texture;
+          let texScale: number;
+          let spriteAnchorX = 0.5;
+          let spriteAnchorY: number;
+          let customMirrorSign = 1;
 
-          const texScale = charTex.baseScale || 1;
+          if (customActor) {
+            tex = useNormalTex ? customActor.pair.normalMat : customActor.pair.albedo;
+            texScale = 1;
+            spriteAnchorX = customActor.pair.anchorX;
+            spriteAnchorY = isDead ? 0.65 : customActor.pair.anchorY;
+            customMirrorSign = customActor.mirrorX ? -1 : 1;
+          } else {
+            const charTex = this.getCharacterTextures(actor);
+            const frameIdx =
+              isHovering && !isDead && !this.reducedMotion
+                ? Math.floor(this.elapsedSeconds * 5.2) % 4
+                : actor.animFrame % 4;
+            tex = useNormalTex
+              ? charTex.normalFrames[rotDir][frameIdx]
+              : charTex.albedoFrames[rotDir][frameIdx];
+            texScale = charTex.baseScale || 1;
+            spriteAnchorY = isDead ? 0.65 : charTex.anchorY;
+          }
+
           if (dodgeGhostAlpha > 0.03 && this.bufferMode === 'final_pbr') {
             const ghostSp = this.displayPool.sprite(tex);
-            ghostSp.anchor.set(0.5, isDead ? 0.65 : charTex.anchorY);
+            ghostSp.anchor.set(spriteAnchorX, spriteAnchorY);
             ghostSp.position.set(baseScrX, baseScrY);
-            ghostSp.scale.set(actorScaleX * texScale, actorScaleY * texScale);
+            ghostSp.scale.set(actorScaleX * texScale * customMirrorSign, actorScaleY * texScale);
             ghostSp.rotation = actorRotation;
             ghostSp.alpha = dodgeGhostAlpha;
             ghostSp.tint = 0xcbd5e1;
@@ -4484,9 +4713,9 @@ export class IsoSceneView {
           }
 
           const sp = this.displayPool.sprite(tex);
-          sp.anchor.set(0.5, isDead ? 0.65 : charTex.anchorY);
+          sp.anchor.set(spriteAnchorX, spriteAnchorY);
           sp.position.set(actorScrX, actorScrY);
-          sp.scale.set(actorScaleX * texScale, actorScaleY * texScale);
+          sp.scale.set(actorScaleX * texScale * customMirrorSign, actorScaleY * texScale);
           sp.rotation = actorRotation;
 
           if (this.bufferMode === 'depth_dag') {

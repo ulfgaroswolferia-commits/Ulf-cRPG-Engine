@@ -1,5 +1,10 @@
 import { TILE_HEIGHT, TILE_WIDTH } from '../core/isoMath';
 import { TileTerrainType } from '../core/worldMap';
+import {
+  getCustomTerrainBuffer,
+  sampleCustomTerrainWorldUv,
+  type CustomTerrainSample
+} from './customTerrainRegistry';
 import { getGlionoxSheets } from './glionoxAtlas';
 import { SynthesizedPbrBufferPair } from './proceduralForge';
 
@@ -388,6 +393,8 @@ function fallbackTerrainRgb(
   }
 }
 
+const scratchTransCustomSample: CustomTerrainSample = { r: 0, g: 0, b: 0, nx: 0, ny: 0 };
+
 /**
  * Generates a cached 128x64 organic feathered transition overlay sprite (albedo + normal/material)
  * that smoothly blends `sourceTerrain` over an adjacent lower-priority terrain tile,
@@ -399,10 +406,11 @@ export function generateTerrainTransitionPbr(
   kind: TerrainTransitionKind,
   variant = 0
 ): SynthesizedPbrBufferPair {
+  const customTerrain = getCustomTerrainBuffer(sourceTerrain);
   const sheets = getGlionoxSheets();
   const hasOga = Boolean(sheets?.ogaTerrainTiles);
-  const vNorm = ((variant % 4) + 4) % 4;
-  const key = `trans_${sourceTerrain}_${slot}_${kind}_v${vNorm}_oga${hasOga ? 1 : 0}`;
+  const vNorm = customTerrain ? ((variant % 16) + 16) % 16 : ((variant % 4) + 4) % 4;
+  const key = `trans_${sourceTerrain}_${slot}_${kind}_v${vNorm}_oga${hasOga ? 1 : 0}_ct${customTerrain ? 1 : 0}`;
   const cached = transitionCache.get(key);
   if (cached) return cached;
 
@@ -506,7 +514,18 @@ export function generateTerrainTransitionPbr(
       let g: number;
       let b: number;
 
-      if (ogaTiles && ogaRow >= 0) {
+      if (customTerrain) {
+        const sample = sampleCustomTerrainWorldUv(
+          customTerrain,
+          vNorm,
+          u,
+          v,
+          scratchTransCustomSample
+        );
+        r = sample.r;
+        g = sample.g;
+        b = sample.b;
+      } else if (ogaTiles && ogaRow >= 0) {
         // Pull sample slightly inward if on the 1px overdraw rim so we always hit opaque OGA pixels
         const pull = diamondDist > 0.96 ? 0.94 / diamondDist : 1.0;
         const sx = Math.max(0, Math.min(127, Math.round(halfW + (x - halfW) * pull)));
