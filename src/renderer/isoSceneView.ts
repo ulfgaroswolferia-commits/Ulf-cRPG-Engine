@@ -1001,6 +1001,11 @@ export class IsoSceneView {
   private currentAppliedCursor = '';
   public hoveredWorldTile: { x: number; y: number; z: number } | null = null;
   public isHighlightAltHeld = false;
+  public isHighlightPinned = false;
+
+  public isInteractiveHighlightActive(): boolean {
+    return this.isHighlightAltHeld || this.isHighlightPinned;
+  }
   public lastBakeDurationMs = 1.2;
   public fps = 60;
 
@@ -2685,10 +2690,119 @@ export class IsoSceneView {
       { passive: false, signal }
     );
 
+    canvas.style.touchAction = 'none';
+
+    const TOUCH_DRAG_THRESHOLD_PX = 12;
+    const activeTouchPointers = new Map<number, { x: number; y: number }>();
+    let touchTapCandidate: { pointerId: number; startX: number; startY: number; lastX: number; lastY: number; dragged: boolean } | null = null;
+    let pinchLastDist: number | null = null;
+    let pinchLastMid: { x: number; y: number } | null = null;
+
+    const executePrimaryInteractAt = (clientX: number, clientY: number): void => {
+      this.isManualCameraPanning = false;
+      this.updateHoveredTileFromPointer(clientX, clientY);
+      if (!this.hoveredWorldTile) return;
+      const { x, y } = this.hoveredWorldTile;
+
+      if (this.activeTool !== 'interact') {
+        const isContinuousTool =
+          this.activeTool === 'paint_terrain' ||
+          this.activeTool === 'raise_elevation' ||
+          this.activeTool === 'lower_elevation' ||
+          this.activeTool === 'flatten_elevation' ||
+          this.activeTool === 'remove_prop';
+        if (isContinuousTool) {
+          this.isPaintingWithBrush = true;
+          this.lastPaintedTileKey = `${x},${y}`;
+        }
+        this.applyEditorToolAtTile(x, y);
+        this.onUiStateChange?.();
+        return;
+      }
+
+      if (this.explorationAttackMode && !this.game.combatState.active) {
+        const hostileAtTile = this.game.npcs.find(
+          (n) =>
+            n.tileX === x &&
+            n.tileY === y &&
+            n.combat?.isHostile &&
+            n.combat.isAlive
+        );
+        this.explorationAttackMode = false;
+        if (hostileAtTile) {
+          this.game.commandAttackEnemyFromExploration(hostileAtTile.id);
+        } else {
+          this.game.addLog('Anulowano celowanie — kliknij przeciwnika, aby rozpocząć walkę.', 'info');
+        }
+        this.onUiStateChange?.();
+        return;
+      }
+
+      // Standard cRPG interaction / movement
+      const npcAtTile = this.game.npcs.find(
+        (n) => n.tileX === x && n.tileY === y && (!n.combat || n.combat.isAlive)
+      );
+      if (npcAtTile) {
+        this.game.commandTalkToNpc(npcAtTile.id);
+        this.onUiStateChange?.();
+        return;
+      }
+
+      const deadNpcAtTile = this.game.npcs.find(
+        (n) => n.tileX === x && n.tileY === y && n.combat && !n.combat.isAlive
+      );
+      if (deadNpcAtTile) {
+        this.game.commandLootCorpse(deadNpcAtTile.id);
+        this.onUiStateChange?.();
+        return;
+      }
+
+      const propAtTile = this.game.getPropAtTile(x, y);
+      if (propAtTile && propAtTile.interactive) {
+        const prevMapId = this.game.map.id;
+        this.game.commandInteractWithProp(propAtTile.id);
+        if (this.game.map.id !== prevMapId) {
+          this.centerCameraOnPlayer();
+        }
+        this.onUiStateChange?.();
+        return;
+      }
+
+      this.game.commandPlayerMoveTo(x, y);
+    };
+
     canvas.addEventListener('pointerdown', (e) => {
       if (document.querySelector(BLOCKING_MODAL_SELECTOR)) {
         return;
       }
+
+      if (e.pointerType === 'touch') {
+        activeTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (activeTouchPointers.size === 1) {
+          touchTapCandidate = {
+            pointerId: e.pointerId,
+            startX: e.clientX,
+            startY: e.clientY,
+            lastX: e.clientX,
+            lastY: e.clientY,
+            dragged: false
+          };
+          pinchLastDist = null;
+          pinchLastMid = null;
+        } else if (activeTouchPointers.size === 2) {
+          // 2-finger pinch-to-zoom & pan cancels any pending 1-finger tap
+          touchTapCandidate = null;
+          const pts = Array.from(activeTouchPointers.values());
+          pinchLastDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          pinchLastMid = {
+            x: (pts[0].x + pts[1].x) * 0.5,
+            y: (pts[0].y + pts[1].y) * 0.5
+          };
+          this.isManualCameraPanning = true;
+        }
+        return;
+      }
+
       if (e.button === 2 && !this.game.combatState.active && this.activeTool === 'interact') {
         this.updateHoveredTileFromPointer(e.clientX, e.clientY);
         if (this.hoveredWorldTile) {
@@ -2718,80 +2832,55 @@ export class IsoSceneView {
       }
 
       if (e.button === 0) {
-        this.isManualCameraPanning = false;
-        this.updateHoveredTileFromPointer(e.clientX, e.clientY);
-        if (!this.hoveredWorldTile) return;
-        const { x, y } = this.hoveredWorldTile;
-
-        if (this.activeTool !== 'interact') {
-          const isContinuousTool =
-            this.activeTool === 'paint_terrain' ||
-            this.activeTool === 'raise_elevation' ||
-            this.activeTool === 'lower_elevation' ||
-            this.activeTool === 'flatten_elevation' ||
-            this.activeTool === 'remove_prop';
-          if (isContinuousTool) {
-            this.isPaintingWithBrush = true;
-            this.lastPaintedTileKey = `${x},${y}`;
-          }
-          this.applyEditorToolAtTile(x, y);
-          this.onUiStateChange?.();
-          return;
-        }
-
-        if (this.explorationAttackMode && !this.game.combatState.active) {
-          const hostileAtTile = this.game.npcs.find(
-            (n) =>
-              n.tileX === x &&
-              n.tileY === y &&
-              n.combat?.isHostile &&
-              n.combat.isAlive
-          );
-          this.explorationAttackMode = false;
-          if (hostileAtTile) {
-            this.game.commandAttackEnemyFromExploration(hostileAtTile.id);
-          } else {
-            this.game.addLog('Anulowano celowanie — kliknij przeciwnika, aby rozpocząć walkę.', 'info');
-          }
-          this.onUiStateChange?.();
-          return;
-        }
-
-        // Standard cRPG interaction / movement
-        const npcAtTile = this.game.npcs.find(
-          (n) => n.tileX === x && n.tileY === y && (!n.combat || n.combat.isAlive)
-        );
-        if (npcAtTile) {
-          this.game.commandTalkToNpc(npcAtTile.id);
-          this.onUiStateChange?.();
-          return;
-        }
-
-        const deadNpcAtTile = this.game.npcs.find(
-          (n) => n.tileX === x && n.tileY === y && n.combat && !n.combat.isAlive
-        );
-        if (deadNpcAtTile) {
-          this.game.commandLootCorpse(deadNpcAtTile.id);
-          this.onUiStateChange?.();
-          return;
-        }
-
-        const propAtTile = this.game.getPropAtTile(x, y);
-        if (propAtTile && propAtTile.interactive) {
-          const prevMapId = this.game.map.id;
-          this.game.commandInteractWithProp(propAtTile.id);
-          if (this.game.map.id !== prevMapId) {
-            this.centerCameraOnPlayer();
-          }
-          this.onUiStateChange?.();
-          return;
-        }
-
-        this.game.commandPlayerMoveTo(x, y);
+        executePrimaryInteractAt(e.clientX, e.clientY);
       }
     }, { signal });
 
     const onPointerOrMouseMove = (e: MouseEvent | PointerEvent): void => {
+      if ('pointerType' in e && e.pointerType === 'touch') {
+        if (!activeTouchPointers.has(e.pointerId)) return;
+        activeTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+        if (activeTouchPointers.size === 2) {
+          const pts = Array.from(activeTouchPointers.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const mid = {
+            x: (pts[0].x + pts[1].x) * 0.5,
+            y: (pts[0].y + pts[1].y) * 0.5
+          };
+          if (pinchLastDist !== null && pinchLastDist > 8) {
+            const scaleRatio = dist / pinchLastDist;
+            this.targetZoom = Math.min(1.65, Math.max(0.55, this.targetZoom * scaleRatio));
+          }
+          if (pinchLastMid !== null) {
+            this.cameraOffsetX += mid.x - pinchLastMid.x;
+            this.cameraOffsetY += mid.y - pinchLastMid.y;
+          }
+          pinchLastDist = dist;
+          pinchLastMid = mid;
+          this.isManualCameraPanning = true;
+          return;
+        }
+
+        if (touchTapCandidate && touchTapCandidate.pointerId === e.pointerId) {
+          const totalMoved = Math.hypot(
+            e.clientX - touchTapCandidate.startX,
+            e.clientY - touchTapCandidate.startY
+          );
+          if (!touchTapCandidate.dragged && totalMoved >= TOUCH_DRAG_THRESHOLD_PX) {
+            touchTapCandidate.dragged = true;
+            this.isManualCameraPanning = true;
+          }
+          if (touchTapCandidate.dragged) {
+            this.cameraOffsetX += e.clientX - touchTapCandidate.lastX;
+            this.cameraOffsetY += e.clientY - touchTapCandidate.lastY;
+          }
+          touchTapCandidate.lastX = e.clientX;
+          touchTapCandidate.lastY = e.clientY;
+        }
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isBlockingModalOpen = Boolean(document.querySelector(BLOCKING_MODAL_SELECTOR));
       if (isBlockingModalOpen) {
@@ -2844,11 +2933,37 @@ export class IsoSceneView {
       }
     }
 
-    window.addEventListener('pointerup', () => {
+    const handleTouchPointerEnd = (e: PointerEvent, isCancel: boolean): void => {
+      if (e.pointerType !== 'touch') return;
+      activeTouchPointers.delete(e.pointerId);
+      if (activeTouchPointers.size < 2) {
+        pinchLastDist = null;
+        pinchLastMid = null;
+      }
+      if (touchTapCandidate && touchTapCandidate.pointerId === e.pointerId) {
+        const shouldTap = !isCancel && !touchTapCandidate.dragged && !document.querySelector(BLOCKING_MODAL_SELECTOR);
+        const tapX = e.clientX;
+        const tapY = e.clientY;
+        touchTapCandidate = null;
+        if (shouldTap) {
+          executePrimaryInteractAt(tapX, tapY);
+        }
+      }
+    };
+
+    window.addEventListener('pointerup', (e) => {
+      handleTouchPointerEnd(e, false);
       this.isDraggingCamera = false;
       this.isPaintingWithBrush = false;
       this.lastPaintedTileKey = '';
       this.updateCanvasCursor();
+    }, { signal });
+
+    window.addEventListener('pointercancel', (e) => {
+      handleTouchPointerEnd(e, true);
+      this.isDraggingCamera = false;
+      this.isPaintingWithBrush = false;
+      this.lastPaintedTileKey = '';
     }, { signal });
 
     document.documentElement.addEventListener('mouseleave', () => {
@@ -5253,7 +5368,7 @@ export class IsoSceneView {
             this.hoveredWorldTile.y >= prop.y &&
             this.hoveredWorldTile.y < prop.y + prop.sizeY;
 
-          const isAltHighlighted = this.isHighlightAltHeld && isPropHighlightableOnAlt(prop);
+          const isAltHighlighted = this.isInteractiveHighlightActive() && isPropHighlightableOnAlt(prop);
           const showInteractiveHint =
             isPropHovered ||
             prop.kind === 'campfire' ||
@@ -5896,7 +6011,7 @@ export class IsoSceneView {
             }
           } else if (
             isHovered ||
-            this.isHighlightAltHeld ||
+            this.isInteractiveHighlightActive() ||
             (actor.dialogueId && !nameAlreadyShownInMarker) ||
             actor.combat?.isHostile ||
             this.bufferMode === 'depth_dag'
