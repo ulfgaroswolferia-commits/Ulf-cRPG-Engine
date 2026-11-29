@@ -143,6 +143,11 @@ uniform float uTime;
 uniform float uEnablePbr;
 uniform vec2 uCameraOffset;
 uniform float uZoom;
+uniform float uMistDensity;
+uniform float uCloudShadowStrength;
+uniform float uGodRayStrength;
+uniform float uLightningFlash;
+uniform float uLightningWarm;
 uniform vec4 uLight0PosRad;
 uniform vec4 uLight0ColInt;
 uniform vec4 uLight1PosRad;
@@ -249,10 +254,15 @@ void main(void) {
     vec3 bloomThreshold = clamp((bloomSample - vec3(0.55)) * 2.0, 0.0, 1.0);
     vec3 bloomGlow = bloomThreshold * bloomThreshold * vec3(1.35, 1.08, 0.85) * 0.35;
 
-    // Smooth continuous per-pixel world-space organic light dappling (replaces per-tile tint steps)
+    // Smooth continuous per-pixel world-space organic light dappling & drifting cloud shadows
     vec2 worldCoord = (vScreenPx - uCameraOffset) / max(0.2, uZoom);
     float dappleNoise = fbmMist(worldCoord * 0.0055);
     float dappleMod = 0.94 + dappleNoise * 0.12;
+    if (uCloudShadowStrength > 0.001) {
+        float cloudN = fbmMist(worldCoord * 0.0013 + vec2(uTime * 0.018, uTime * 0.009));
+        float cloudShade = smoothstep(0.42, 0.84, cloudN) * uCloudShadowStrength * 2.0;
+        dappleMod *= (1.0 - cloudShade);
+    }
 
     // Natural ambient illumination with time-of-day atmospheric color grading
     // Cool crisp moonlight at low ambient; subtle warm golden daylight at high ambient
@@ -278,12 +288,29 @@ void main(void) {
     // Energy-conserving soft-knee compression so overlapping lights never blind or wash out textures
     dynamicLights = dynamicLights / (vec3(1.0) + dynamicLights * 0.95);
 
-    // Subtle drifting woodland mist (soft continuous atmosphere without tile stepping)
+    // Subtle drifting woodland / swamp mist (density driven by weather & biome)
     float mist = fbmMist(worldCoord * 0.0035 + vec2(uTime * 0.03, -uTime * 0.015));
-    float mistMask = smoothstep(0.50, 0.82, mist) * 0.035;
-    vec3 mistCol = (vec3(0.12, 0.16, 0.22) + dynamicLights * 0.22) * mistMask;
+    float mistMask = smoothstep(0.46, 0.82, mist) * max(0.02, uMistDensity);
+    vec3 mistCol = (vec3(0.14, 0.18, 0.24) + dynamicLights * 0.24) * mistMask;
 
-    vec3 rawColor = ambientCol + dynamicLights + bloomGlow + mistCol;
+    // Subtle diagonal sunlight shafts (god-rays) during dawn & clear daylight outdoors
+    vec3 godRayCol = vec3(0.0);
+    if (uGodRayStrength > 0.001) {
+        float rayCoord = worldCoord.x * 0.0042 + worldCoord.y * 0.0024 - uTime * 0.014;
+        float rayBand = pow(max(0.0, sin(rayCoord) * 0.5 + 0.5), 4.0);
+        float rayNoise = mistNoise(vec2(rayCoord * 0.65, uTime * 0.02));
+        float topFade = clamp(1.0 - vTextureCoord.y * 0.75, 0.15, 1.0);
+        godRayCol = vec3(1.0, 0.88, 0.66) * rayBand * rayNoise * topFade * uGodRayStrength;
+    }
+
+    // Gentle non-strobing storm lightning or amber spark-storm sky flash
+    vec3 flashCol = vec3(0.0);
+    if (uLightningFlash > 0.001) {
+        vec3 flashTint = mix(vec3(0.76, 0.86, 1.0), vec3(1.0, 0.78, 0.45), uLightningWarm);
+        flashCol = (base.rgb * 0.55 + vec3(0.25)) * flashTint * uLightningFlash;
+    }
+
+    vec3 rawColor = ambientCol + dynamicLights + bloomGlow + mistCol + godRayCol + flashCol;
 
     // ACES Filmic tonemapping for lush, rich dark-fantasy contrast & deep velvet blacks
     vec3 graded = acesFilmic(rawColor * 1.08);
@@ -316,6 +343,11 @@ export function createAtmosphericPostFilter(): Filter | null {
           uEnablePbr: { value: 1.0, type: 'f32' },
           uCameraOffset: { value: [640, 360], type: 'vec2<f32>' },
           uZoom: { value: 1.0, type: 'f32' },
+          uMistDensity: { value: 0.035, type: 'f32' },
+          uCloudShadowStrength: { value: 0.0, type: 'f32' },
+          uGodRayStrength: { value: 0.0, type: 'f32' },
+          uLightningFlash: { value: 0.0, type: 'f32' },
+          uLightningWarm: { value: 0.0, type: 'f32' },
           uLight0PosRad: { value: [0, 0, 42, 0], type: 'vec4<f32>' },
           uLight0ColInt: { value: [1, 0.65, 0.25, 0], type: 'vec4<f32>' },
           uLight1PosRad: { value: [0, 0, 42, 0], type: 'vec4<f32>' },
@@ -350,6 +382,14 @@ export function createAtmosphericPostFilter(): Filter | null {
 
 const MAX_POST_LIGHTS = 12;
 
+export interface AtmosphericUniformExtras {
+  mistDensity?: number;
+  cloudShadowStrength?: number;
+  godRayStrength?: number;
+  lightningFlash?: number;
+  lightningWarm?: number;
+}
+
 export function updateAtmosphericFilterUniforms(
   filter: Filter | null,
   ambient: number,
@@ -360,7 +400,8 @@ export function updateAtmosphericFilterUniforms(
   zoom: number,
   lights: ReadonlyArray<ScreenSpacePointLight>,
   viewportCenterX = 640,
-  viewportCenterY = 360
+  viewportCenterY = 360,
+  extras?: AtmosphericUniformExtras
 ): void {
   if (!filter) return;
   const group = filter.resources.postUniforms?.uniforms;
@@ -376,6 +417,11 @@ export function updateAtmosphericFilterUniforms(
     group.uCameraOffset[1] = cameraOffsetY;
   }
   group.uZoom = zoom;
+  group.uMistDensity = extras?.mistDensity ?? 0.035;
+  group.uCloudShadowStrength = extras?.cloudShadowStrength ?? 0.0;
+  group.uGodRayStrength = extras?.godRayStrength ?? 0.0;
+  group.uLightningFlash = extras?.lightningFlash ?? 0.0;
+  group.uLightningWarm = extras?.lightningWarm ?? 0.0;
 
   const selectedLights: ScreenSpacePointLight[] =
     lights.length <= MAX_POST_LIGHTS

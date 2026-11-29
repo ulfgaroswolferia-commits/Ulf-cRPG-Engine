@@ -91,7 +91,8 @@ import {
   CrpgGameState,
   direction8ToVector,
   MERCHANT_ACTOR_IDS,
-  resolveTravelSignpostDestination
+  resolveTravelSignpostDestination,
+  type WeatherMode
 } from '../rpg/gameLoop';
 import {
   createAtmosphericPostFilter,
@@ -593,6 +594,58 @@ export function computeProjectileArcPoint(
   return { x, y, angle: Math.atan2(dy, dx) };
 }
 
+/**
+ * Pure mapping from active weather, indoor/outdoor biome, swamp presence, and ambient light
+ * to atmospheric post-filter uniforms (mist density, drifting cloud shadows, god-rays, flashes).
+ */
+export function computeAtmosphericShaderParams(opts: {
+  weather: WeatherMode;
+  isOutdoor: boolean;
+  isSwamp: boolean;
+  ambient: number;
+  lightningFlash: number;
+}): {
+  mistDensity: number;
+  cloudShadowStrength: number;
+  godRayStrength: number;
+  lightningFlash: number;
+  lightningWarm: number;
+} {
+  if (!opts.isOutdoor) {
+    return {
+      mistDensity: 0.03,
+      cloudShadowStrength: 0.0,
+      godRayStrength: 0.0,
+      lightningFlash: 0.0,
+      lightningWarm: 0.0
+    };
+  }
+  const mistBase = opts.isSwamp ? 0.068 : 0.035;
+  const mistDensity =
+    opts.weather === 'fog'
+      ? Math.max(0.095, mistBase + 0.035)
+      : opts.weather === 'rain'
+        ? Math.max(0.058, mistBase + 0.015)
+        : mistBase;
+  const isDayOrDawn = opts.ambient >= 0.48;
+  const cloudShadowStrength =
+    opts.weather === 'clear' && isDayOrDawn ? 0.07 : opts.weather === 'fog' && isDayOrDawn ? 0.035 : 0.0;
+  const godRayStrength =
+    opts.weather === 'clear' && opts.ambient >= 0.52 ? 0.055 : 0.0;
+  const lightningFlash =
+    opts.weather === 'rain' || opts.weather === 'spark_storm'
+      ? Math.max(0, Math.min(0.18, opts.lightningFlash))
+      : 0.0;
+  const lightningWarm = opts.weather === 'spark_storm' ? 1.0 : 0.0;
+  return {
+    mistDensity,
+    cloudShadowStrength,
+    godRayStrength,
+    lightningFlash,
+    lightningWarm
+  };
+}
+
 interface FloatingParticle {
   x: number;
   y: number;
@@ -891,6 +944,15 @@ export class IsoSceneView {
   private readonly slashArcs: SlashArcVfx[] = [];
   private readonly projectiles: ProjectileVfx[] = [];
   private readonly groundDecals: GroundDecalVfx[] = [];
+  private readonly rainRipples: Array<{
+    x: number;
+    y: number;
+    z: number;
+    life: number;
+    maxLife: number;
+  }> = [];
+  private lightningFlashIntensity = 0;
+  private nextLightningCooldown = 10.5;
   private readonly shockwaves: ShockwaveRingVfx[] = [];
   private readonly hitFlashTimers = new Map<
     string,
@@ -2378,6 +2440,8 @@ export class IsoSceneView {
     this.slashArcs.length = 0;
     this.projectiles.length = 0;
     this.groundDecals.length = 0;
+    this.rainRipples.length = 0;
+    this.lightningFlashIntensity = 0;
     this.shockwaves.length = 0;
     this.hitFlashTimers.clear();
     this.footstepDustCooldowns.clear();
@@ -3160,6 +3224,76 @@ export class IsoSceneView {
       }
     }
 
+    // Weather particles: rain ripples, gentle storm lightning, spark storm embers & swamp mist
+    for (let i = this.rainRipples.length - 1; i >= 0; i--) {
+      this.rainRipples[i].life += dt;
+      if (this.rainRipples[i].life >= this.rainRipples[i].maxLife) {
+        this.rainRipples.splice(i, 1);
+      }
+    }
+    if (this.lightningFlashIntensity > 0) {
+      this.lightningFlashIntensity = Math.max(0, this.lightningFlashIntensity - dt * 0.55);
+    }
+    const weather = this.game.activeWeather;
+    if (this.cachedIsOutdoor && !this.reducedMotion) {
+      if (weather === 'rain' || weather === 'spark_storm') {
+        this.nextLightningCooldown -= dt;
+        if (this.nextLightningCooldown <= 0) {
+          this.lightningFlashIntensity = weather === 'rain' ? 0.16 : 0.14;
+          this.nextLightningCooldown = 8.0 + Math.random() * 8.0;
+        }
+      }
+      if (weather === 'rain' && this.rainRipples.length < 18 && Math.random() < dt * 22) {
+        const rx = this.game.player.x + (Math.random() - 0.5) * 14;
+        const ry = this.game.player.y + (Math.random() - 0.5) * 14;
+        const tile = this.game.map.tiles[Math.floor(ry)]?.[Math.floor(rx)];
+        if (tile) {
+          this.rainRipples.push({
+            x: rx,
+            y: ry,
+            z: tile.z,
+            life: 0,
+            maxLife: 0.34 + Math.random() * 0.18
+          });
+        }
+      } else if (weather === 'spark_storm' && this.particles.length < 110 && Math.random() < dt * 16) {
+        const sx = this.game.player.x + (Math.random() - 0.5) * 16;
+        const sy = this.game.player.y + (Math.random() - 0.5) * 16;
+        const sparkCols = [0xfde68a, 0xfbbf24, 0xf59e0b, 0xe2e8f0];
+        this.particles.push({
+          x: sx,
+          y: sy,
+          z: this.game.player.z + 3.2 + Math.random() * 1.8,
+          vx: -0.55 + (Math.random() - 0.5) * 0.3,
+          vy: 0.25 + (Math.random() - 0.5) * 0.2,
+          vz: -1.1 - Math.random() * 0.6,
+          life: 0,
+          maxLife: 1.4 + Math.random() * 1.0,
+          color: sparkCols[Math.floor(Math.random() * sparkCols.length)],
+          size: 1.8 + Math.random() * 1.3,
+          kind: 'ember'
+        });
+      }
+      const isSwamp = /bagn|moczar|trzesaw/i.test(`${this.game.map.id} ${this.game.map.name ?? ''}`);
+      if ((weather === 'fog' || isSwamp) && this.particles.length < 100 && Math.random() < dt * 4.5) {
+        const mx = this.game.player.x + (Math.random() - 0.5) * 15;
+        const my = this.game.player.y + (Math.random() - 0.5) * 15;
+        this.particles.push({
+          x: mx,
+          y: my,
+          z: this.game.player.z + 0.25,
+          vx: 0.22 + Math.random() * 0.18,
+          vy: (Math.random() - 0.5) * 0.12,
+          vz: 0.03,
+          life: 0,
+          maxLife: 2.8 + Math.random() * 1.6,
+          color: 0xcbd5e1,
+          size: 7.5 + Math.random() * 5.0,
+          kind: 'mist'
+        });
+      }
+    }
+
     // Footstep dust puffs beneath running hero & NPCs
     if (!this.reducedMotion) {
       const movingActors = [this.game.player, ...this.game.npcs];
@@ -3688,6 +3822,20 @@ export class IsoSceneView {
         }
       }
     }
+
+    // Raindrop ground/water splash ripples during rain
+    if (this.bufferMode === 'final_pbr' && this.cachedIsOutdoor && this.rainRipples.length > 0) {
+      const ripGfx = this.groundShadowsGraphics;
+      for (const r of this.rainRipples) {
+        const rotR = toRotatedContinuous(r.x, r.y, mapW, mapH, this.rotation);
+        const scrR = gridToScreen(rotR.rx, rotR.ry, r.z);
+        const p = Math.max(0, Math.min(1, r.life / r.maxLife));
+        const rad = 2.5 + p * 8.5;
+        ripGfx
+          .ellipse(scrR.x, scrR.y, rad, rad * 0.48)
+          .stroke({ color: 0xcbd5e1, width: 1.0, alpha: (1 - p) * 0.34 });
+      }
+    }
     const { width: rotW, height: rotH } = getRotatedDimensions(mapW, mapH, this.rotation);
     const useNormalTex = this.bufferMode === 'normal_map';
     const screenLights = this.buildScreenSpaceLights();
@@ -3701,6 +3849,14 @@ export class IsoSceneView {
       (typeof window !== 'undefined' ? window.innerHeight : 0) ||
       720;
 
+    const isSwampMap = /bagn|moczar|trzesaw/i.test(`${this.game.map.id} ${this.game.map.name ?? ''}`);
+    const atmosExtras = computeAtmosphericShaderParams({
+      weather: this.game.activeWeather,
+      isOutdoor: this.cachedIsOutdoor,
+      isSwamp: isSwampMap,
+      ambient: this.game.ambientLightIntensity,
+      lightningFlash: this.reducedMotion ? 0 : this.lightningFlashIntensity
+    });
     updateAtmosphericFilterUniforms(
       this.postFilter,
       this.game.ambientLightIntensity,
@@ -3711,7 +3867,8 @@ export class IsoSceneView {
       this.zoom,
       screenLights,
       viewW * 0.5,
-      viewH * 0.5
+      viewH * 0.5,
+      atmosExtras
     );
 
     // When the WebGL per-pixel atmospheric post-filter is active, floor tiles MUST use a uniform
@@ -3727,6 +3884,67 @@ export class IsoSceneView {
     const maxLocalX = (viewW - this.cameraOffsetX + cullPad) / Math.max(0.25, this.zoom);
     const minLocalY = (-this.cameraOffsetY - cullPad) / Math.max(0.25, this.zoom);
     const maxLocalY = (viewH - this.cameraOffsetY + cullPad) / Math.max(0.25, this.zoom);
+
+    // Subtle animated water ripples & daylight/moonlight reflections on abyss_water tiles
+    if (this.bufferMode === 'final_pbr' && !this.reducedMotion) {
+      const waterGfx = this.groundShadowsGraphics;
+      const shimmerCol = this.game.ambientLightIntensity >= 0.48 ? 0xe0f2fe : 0x93c5fd;
+      const tWater = this.elapsedSeconds;
+      for (let ty = 0; ty < mapH; ty++) {
+        const row = this.game.map.tiles[ty];
+        for (let tx = 0; tx < mapW; tx++) {
+          const tile = row[tx];
+          if (tile.terrain !== 'abyss_water') continue;
+          const rotW = toRotatedContinuous(tx + 0.5, ty + 0.5, mapW, mapH, this.rotation);
+          const scrW = gridToScreen(rotW.rx, rotW.ry, tile.z);
+          if (
+            scrW.x < minLocalX - 64 ||
+            scrW.x > maxLocalX + 64 ||
+            scrW.y < minLocalY - 48 ||
+            scrW.y > maxLocalY + 48
+          ) {
+            continue;
+          }
+          const phase = tx * 1.37 + ty * 2.13;
+          const wave1 = Math.sin(tWater * 1.45 + phase);
+          const wave2 = Math.cos(tWater * 1.15 + phase * 1.6);
+          const a1 = 0.08 + 0.08 * (wave1 * 0.5 + 0.5);
+          const a2 = 0.06 + 0.06 * (wave2 * 0.5 + 0.5);
+          waterGfx
+            .moveTo(scrW.x - 10 + wave1 * 4, scrW.y - 3)
+            .lineTo(scrW.x + 6 + wave1 * 4, scrW.y - 3)
+            .stroke({ color: shimmerCol, width: 1.2, alpha: a1 })
+            .moveTo(scrW.x - 6 - wave2 * 3.5, scrW.y + 4)
+            .lineTo(scrW.x + 8 - wave2 * 3.5, scrW.y + 4)
+            .stroke({ color: shimmerCol, width: 1.0, alpha: a2 });
+        }
+      }
+    }
+
+    // Slanted rain streaks overlay across viewport during outdoor rain (ulewa)
+    if (
+      this.bufferMode === 'final_pbr' &&
+      this.cachedIsOutdoor &&
+      this.game.activeWeather === 'rain' &&
+      !this.reducedMotion
+    ) {
+      const rainGfx = this.lightingOverlayGraphics;
+      const spanW = Math.max(400, maxLocalX - minLocalX + 160);
+      const spanH = Math.max(300, maxLocalY - minLocalY + 160);
+      const tRain = this.elapsedSeconds;
+      for (let i = 0; i < 65; i++) {
+        const seedX = ((i * 2654435761) >>> 0) / 4294967296;
+        const seedY = (((i + 37) * 2246822519) >>> 0) / 4294967296;
+        const speed = 520 + (i % 5) * 65;
+        const rx = minLocalX - 80 + (((seedX * spanW - tRain * 125) % spanW) + spanW) % spanW;
+        const ry = minLocalY - 80 + (((seedY * spanH + tRain * speed) % spanH) + spanH) % spanH;
+        const len = 14 + (i % 4) * 4;
+        rainGfx
+          .moveTo(rx, ry)
+          .lineTo(rx - len * 0.24, ry + len)
+          .stroke({ color: 0xcbd5e1, width: 1.0, alpha: 0.22 + (i % 3) * 0.05 });
+      }
+    }
 
     // 1. Render Seamless Isometric Floor Tiles + Organic Terrain Transitions in Painter Order
     const showTacticalGrid =

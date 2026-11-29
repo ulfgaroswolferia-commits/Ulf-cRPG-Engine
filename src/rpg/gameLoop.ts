@@ -122,6 +122,7 @@ export interface CombatAttackEvent {
 }
 
 export type LogSeverity = 'info' | 'important' | 'critical' | 'combat';
+export type WeatherMode = 'clear' | 'rain' | 'fog' | 'spark_storm';
 
 export interface ChronicleEntry {
   id: string;
@@ -390,6 +391,7 @@ export class CrpgGameState {
   public fogOfWarEnabled = false;
   public wallCutawayEnabled = true;
   public ambientLightIntensity = 0.46;
+  public activeWeather: WeatherMode = 'clear';
   public mapRevision = 1;
 
   public bumpMapRevision(): void {
