@@ -295,6 +295,100 @@ export interface NpcPatrolRoutine {
   moveSpeed: number;
 }
 
+export interface FlankingAdvantage {
+  active: boolean;
+  kind: 'none' | 'backstab' | 'flank';
+  hitBonusPct: number;
+  damageMultiplier: number;
+  label: string;
+}
+
+export function direction8ToUnitVector(dir: Direction8): { x: number; y: number } {
+  const v = DIR8_VECTORS[dir];
+  const len = Math.hypot(v.x, v.y) || 1;
+  return { x: v.x / len, y: v.y / len };
+}
+
+/**
+ * Pure tactical positioning evaluation:
+ * - Backstab: attacking from >110° behind target's facing direction (+15% hit, +20% dmg)
+ * - Flank: attacking while a living ally engages the opposite side of the target (+15% hit, +20% dmg)
+ */
+export function evaluateFlankingAdvantage(params: {
+  attacker: { tileX: number; tileY: number };
+  target: { tileX: number; tileY: number; direction: Direction8 };
+  allies?: ReadonlyArray<{ tileX: number; tileY: number }>;
+}): FlankingAdvantage {
+  const dx = params.attacker.tileX - params.target.tileX;
+  const dy = params.attacker.tileY - params.target.tileY;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.01) {
+    return { active: false, kind: 'none', hitBonusPct: 0, damageMultiplier: 1, label: '' };
+  }
+  const ax = dx / dist;
+  const ay = dy / dist;
+
+  // 1. Companion flanking check (ally adjacent on opposite side)
+  if (params.allies && params.allies.length > 0) {
+    for (const ally of params.allies) {
+      const adx = ally.tileX - params.target.tileX;
+      const ady = ally.tileY - params.target.tileY;
+      const aDist = Math.hypot(adx, ady);
+      if (aDist > 0.01 && aDist <= 1.6) {
+        const dotAlly = ax * (adx / aDist) + ay * (ady / aDist);
+        if (dotAlly <= -0.25) {
+          return {
+            active: true,
+            kind: 'flank',
+            hitBonusPct: 15,
+            damageMultiplier: 1.2,
+            label: 'Flankowanie (+15% traf. · +20% obr.)'
+          };
+        }
+      }
+    }
+  }
+
+  // 2. Backstab check (attacker behind target's facing vector, > ~110 deg)
+  const face = direction8ToUnitVector(params.target.direction);
+  const dotFace = ax * face.x + ay * face.y;
+  if (dotFace <= -0.35) {
+    return {
+      active: true,
+      kind: 'backstab',
+      hitBonusPct: 15,
+      damageMultiplier: 1.2,
+      label: 'Cios w plecy (+15% traf. · +20% obr.)'
+    };
+  }
+
+  return { active: false, kind: 'none', hitBonusPct: 0, damageMultiplier: 1, label: '' };
+}
+
+/**
+ * Pure Opportunity Attack check: returns living hostile melee enemies whose engagement zone
+ * (<= 1.55 tiles) is being exited without active Guard (Garda).
+ */
+export function findOpportunityAttackers(params: {
+  fromTile: { x: number; y: number };
+  toTile: { x: number; y: number };
+  playerDefending: boolean;
+  enemies: ReadonlyArray<ActorEntity>;
+}): ActorEntity[] {
+  if (params.playerDefending) return [];
+  if (params.fromTile.x === params.toTile.x && params.fromTile.y === params.toTile.y) return [];
+  const threateners: ActorEntity[] = [];
+  for (const enemy of params.enemies) {
+    if (!enemy.combat?.isAlive || !enemy.combat.isHostile) continue;
+    const startDist = Math.hypot(enemy.tileX - params.fromTile.x, enemy.tileY - params.fromTile.y);
+    const endDist = Math.hypot(enemy.tileX - params.toTile.x, enemy.tileY - params.toTile.y);
+    if (startDist <= 1.55 && endDist > 1.55) {
+      threateners.push(enemy);
+    }
+  }
+  return threateners;
+}
+
 /**
  * Pure helper adjusting NPC patrol cadence & shelter preference based on night/storm atmosphere.
  * NPCs never disappear from the map (quests stay accessible), but slow down or gather near
@@ -2370,6 +2464,16 @@ export class CrpgGameState {
       return null;
     }
 
+    // Evaluate tactical Flanking / Backstab BEFORE turning enemy to face attacker
+    const livingAllies = this.npcs.filter(
+      (n) => n.id !== enemy.id && n.combat?.isAlive && !n.combat.isHostile
+    );
+    const flanking = evaluateFlankingAdvantage({
+      attacker: this.player,
+      target: enemy,
+      allies: livingAllies
+    });
+
     // Face each other
     this.player.direction = deltaToDirection8(
       enemy.tileX - this.player.tileX,
@@ -2379,6 +2483,21 @@ export class CrpgGameState {
       this.player.tileX - enemy.tileX,
       this.player.tileY - enemy.tileY
     );
+
+    if (flanking.active) {
+      playerSnap.derived.activeProficiency = Math.min(
+        99,
+        playerSnap.derived.activeProficiency + flanking.hitBonusPct
+      );
+      playerSnap.derived.minDamage = Math.max(
+        1,
+        Math.round(playerSnap.derived.minDamage * flanking.damageMultiplier)
+      );
+      playerSnap.derived.maxDamage = Math.max(
+        playerSnap.derived.minDamage,
+        Math.round(playerSnap.derived.maxDamage * flanking.damageMultiplier)
+      );
+    }
 
     const usedSurpriseBonus = this.surpriseBonusPending;
     if (usedSurpriseBonus) {
@@ -2404,9 +2523,14 @@ export class CrpgGameState {
       this.player.combat!.ap = Math.min(this.player.combat!.maxAp + 2, this.player.combat!.ap + 2);
       this.addCombatLog('⚡ Furia Peruna! Krytyczne trafienie w zwarciu przywraca +2 AP.');
     }
+    const flankTag = flanking.active
+      ? flanking.kind === 'flank'
+        ? ' · Flanka'
+        : ' · Cios w plecy'
+      : '';
     const modeLabel = usedSurpriseBonus
-      ? `${ATTACK_MODE_META[mode].label} · Zaskoczenie`
-      : ATTACK_MODE_META[mode].label;
+      ? `${ATTACK_MODE_META[mode].label} · Zaskoczenie${flankTag}`
+      : `${ATTACK_MODE_META[mode].label}${flankTag}`;
 
     if (!outcome.hit) {
       this.pushFloatingCombatText(
@@ -3428,6 +3552,27 @@ export class CrpgGameState {
     );
   }
 
+  public evaluatePlayerFlanking(enemy: ActorEntity): FlankingAdvantage {
+    const livingAllies = this.npcs.filter(
+      (n) => n.id !== enemy.id && n.combat?.isAlive && !n.combat.isHostile
+    );
+    return evaluateFlankingAdvantage({
+      attacker: this.player,
+      target: enemy,
+      allies: livingAllies
+    });
+  }
+
+  public getOpportunityAttackersForMove(toX: number, toY: number): ActorEntity[] {
+    if (!this.combatState.active || !this.player.combat) return [];
+    return findOpportunityAttackers({
+      fromTile: { x: this.player.tileX, y: this.player.tileY },
+      toTile: { x: toX, y: toY },
+      playerDefending: Boolean(this.player.combat.defending),
+      enemies: this.npcs
+    });
+  }
+
   public commandPlayerMoveTo(targetX: number, targetY: number): boolean {
     this.player.pendingInteractionPropId = null;
     this.player.pendingDialogueActorId = null;
@@ -3469,8 +3614,62 @@ export class CrpgGameState {
       }
       const steps = path.slice(1, 1 + maxSteps);
       const apCost = steps.length * apPerStep;
-      this.player.combat.ap = Math.max(0, this.player.combat.ap - apCost);
       const dest = steps[steps.length - 1];
+
+      // Opportunity Attack when leaving melee engagement without Guard (Garda)
+      const oppAttackers = this.getOpportunityAttackersForMove(dest.x, dest.y);
+      if (oppAttackers.length > 0) {
+        const opp = oppAttackers[0];
+        const enemySnap = this.getActorCombatant(opp);
+        const playerSnap = this.getActorCombatant(this.player);
+        const oppDist = Math.hypot(opp.tileX - this.player.tileX, opp.tileY - this.player.tileY);
+        const rng = () => Math.random();
+        const oppOut = resolveCombatAttack(enemySnap, playerSnap, oppDist, 'quick', rng);
+        opp.direction = deltaToDirection8(
+          this.player.tileX - opp.tileX,
+          this.player.tileY - opp.tileY
+        );
+        opp.attackAnimTimer = 0.28;
+        opp.attackAnimMaxTimer = 0.28;
+        opp.attackTargetX = this.player.x;
+        opp.attackTargetY = this.player.y;
+        this.triggerCombatAttackResolved({
+          attacker: opp,
+          target: this.player,
+          outcome: oppOut
+        });
+        if (oppOut.hit) {
+          this.player.combat.hp = Math.max(0, this.player.combat.hp - oppOut.damageDealt);
+          this.player.hitRecoilTimer = 0.24;
+          this.pushFloatingCombatText(
+            this.player.x,
+            this.player.y,
+            this.player.z + 1.9,
+            `⚡ OKAZYJNY -${oppOut.damageDealt} HP!`,
+            0xff5252
+          );
+          this.addCombatLog(
+            `⚡ Cios okazyjny! ${opp.recipe.name} wykorzystał wycofanie bez Gardy i zadał -${oppOut.damageDealt} HP!`
+          );
+        } else {
+          this.pushFloatingCombatText(
+            this.player.x,
+            this.player.y,
+            this.player.z + 1.9,
+            '⚡ OKAZYJNY: UNIK!',
+            0x93c5fd
+          );
+          this.addCombatLog(
+            `💨 ${opp.recipe.name} wyprowadził cios okazyjny przy wycofaniu, lecz chybił!`
+          );
+        }
+        if (this.player.combat.hp <= 0) {
+          this.handlePlayerDefeated();
+          return true;
+        }
+      }
+
+      this.player.combat.ap = Math.max(0, this.player.combat.ap - apCost);
       this.player.tileX = dest.x;
       this.player.tileY = dest.y;
       this.player.x = dest.x + 0.5;

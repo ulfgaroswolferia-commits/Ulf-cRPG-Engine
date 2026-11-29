@@ -514,6 +514,37 @@ export function shouldSpawnNocturnalMoths(
   return timeOfDay === 'noc' || timeOfDay === 'zmierzch';
 }
 
+export interface CombatTargetLineVisual {
+  tone: 'clear' | 'warning' | 'blocked';
+  color: number;
+  label: string;
+}
+
+/**
+ * Pure tactical targeting line classification for 2.5D combat hover preview.
+ */
+export function classifyCombatTargetLine(params: {
+  inRange: boolean;
+  hasEnoughAp: boolean;
+  hasCover: boolean;
+  isRanged: boolean;
+  flankingActive: boolean;
+}): CombatTargetLineVisual {
+  if (!params.inRange) {
+    return { tone: 'blocked', color: 0xff453a, label: 'Poza zasięgiem' };
+  }
+  if (!params.hasEnoughAp) {
+    return { tone: 'blocked', color: 0xff453a, label: 'Za mało PA' };
+  }
+  if (params.isRanged && params.hasCover) {
+    return { tone: 'warning', color: 0xf59e0b, label: 'Osłona (-20%)' };
+  }
+  if (params.flankingActive) {
+    return { tone: 'clear', color: 0xfacc15, label: 'Flanka (+15%)' };
+  }
+  return { tone: 'clear', color: 0x34d399, label: 'Czysty zasięg' };
+}
+
 const ALT_HIGHLIGHT_PROP_KINDS: ReadonlySet<PropKind> = new Set<PropKind>([
   'chest',
   'ground_loot',
@@ -4504,10 +4535,23 @@ export class IsoSceneView {
                     .fill({ color: 0xff453a, alpha: 0.08 })
                     .stroke({ color: 0xff453a, width: 1.35, alpha: 0.48 });
                 } else if (isPlayerCombatTurn && walkOk && this.cachedCombatReachSet.has(cellIdx)) {
+                  const inEnemyThreatZone = this.game.npcs.some(
+                    (n) =>
+                      n.combat?.isAlive &&
+                      n.combat.isHostile &&
+                      Math.hypot(n.tileX - cell.x, n.tileY - cell.y) <= 1.55
+                  );
                   this.cursorAndPathGraphics
                     .poly(poly)
-                    .fill({ color: 0x4deeea, alpha: 0.055 })
-                    .stroke({ color: 0x4deeea, width: 1.35, alpha: 0.48 });
+                    .fill({
+                      color: inEnemyThreatZone ? 0xf97316 : 0x4deeea,
+                      alpha: inEnemyThreatZone ? 0.08 : 0.055
+                    })
+                    .stroke({
+                      color: inEnemyThreatZone ? 0xfb923c : 0x4deeea,
+                      width: 1.35,
+                      alpha: inEnemyThreatZone ? 0.54 : 0.48
+                    });
                 } else {
                   this.cursorAndPathGraphics
                     .poly(poly)
@@ -4613,6 +4657,12 @@ export class IsoSceneView {
         this.bufferMode === 'walkability_fov';
 
       if (useDiamondHover) {
+        const oppWarning =
+          isPlayerCombatTurn &&
+          !npcHover &&
+          this.game.isTileWalkable(hx, hy) &&
+          this.game.getOpportunityAttackersForMove(hx, hy).length > 0;
+        const hoverStrokeColor = oppWarning ? 0xff453a : highlightColor;
         this.cursorAndPathGraphics
           .poly([
             hScr.x,
@@ -4624,8 +4674,121 @@ export class IsoSceneView {
             hScr.x - TILE_WIDTH * 0.5,
             hScr.y
           ])
-          .fill({ color: highlightColor, alpha: 0.18 })
-          .stroke({ color: highlightColor, width: 2.2, alpha: 0.92 });
+          .fill({ color: hoverStrokeColor, alpha: oppWarning ? 0.24 : 0.18 })
+          .stroke({ color: hoverStrokeColor, width: oppWarning ? 2.6 : 2.2, alpha: 0.94 });
+
+        if (oppWarning) {
+          const warnLabel = this.displayPool.text(
+            '⚠️ Cios okazyjny! (użyj Gardy)',
+            'opp_attack_warn',
+            () => ({
+              fontFamily: 'Inter, system-ui, sans-serif',
+              fontSize: 11,
+              fontWeight: '700',
+              fill: '#fecaca',
+              stroke: { color: '#450a0a', width: 3 }
+            })
+          );
+          warnLabel.anchor.set(0.5, 1);
+          warnLabel.position.set(hScr.x, hScr.y - 22);
+          this.debugOverlayContainer.addChild(warnLabel);
+        }
+
+        // Tactical Combat Hover: Flanking Wedge behind enemy + Dashed Targeting Line (LOS/Range/Cover)
+        if (isPlayerCombatTurn && npcHover?.combat?.isHostile && npcHover.combat.isAlive) {
+          const enemyRot = toRotatedContinuous(npcHover.x, npcHover.y, mapW, mapH, this.rotation);
+          const enemyScr = gridToScreen(enemyRot.rx, enemyRot.ry, npcHover.z);
+          const playerRot = toRotatedContinuous(
+            this.game.player.x,
+            this.game.player.y,
+            mapW,
+            mapH,
+            this.rotation
+          );
+          const playerScr = gridToScreen(playerRot.rx, playerRot.ry, this.game.player.z);
+
+          // 1. Subtle golden flanking wedge behind the enemy (>110 deg opposite facing)
+          const fwd = direction8ToVector(npcHover.direction);
+          const backAngle = Math.atan2(-fwd.y, -fwd.x);
+          const wedgeHalf = (55 * Math.PI) / 180;
+          const wedgeRadius = 1.25;
+          const wedgePts: number[] = [enemyScr.x, enemyScr.y];
+          for (let i = 0; i <= 6; i++) {
+            const a = backAngle - wedgeHalf + (2 * wedgeHalf * i) / 6;
+            const wx = npcHover.x + Math.cos(a) * wedgeRadius;
+            const wy = npcHover.y + Math.sin(a) * wedgeRadius;
+            const ptRot = toRotatedContinuous(wx, wy, mapW, mapH, this.rotation);
+            const ptScr = gridToScreen(ptRot.rx, ptRot.ry, npcHover.z);
+            wedgePts.push(ptScr.x, ptScr.y);
+          }
+          this.cursorAndPathGraphics
+            .poly(wedgePts)
+            .fill({ color: 0xfacc15, alpha: 0.14 })
+            .stroke({ color: 0xfde047, width: 1.2, alpha: 0.45 });
+
+          // 2. Dashed tactical targeting line (clean / cover / out-of-range)
+          const playerSnap = this.game.getActorCombatant(this.game.player);
+          const dist = Math.hypot(
+            npcHover.tileX - this.game.player.tileX,
+            npcHover.tileY - this.game.player.tileY
+          );
+          const maxRange = playerSnap.derived.weaponProfile.maxRange;
+          const isRanged = maxRange > 1.8;
+          const inRange = dist <= maxRange + 0.35;
+          const hasEnoughAp =
+            (this.game.player.combat?.ap ?? 0) >= playerSnap.derived.weaponProfile.baseApCost;
+          const enemyHasCover = this.game.map.props.some(
+            (p) =>
+              p.blocksMovement &&
+              Math.hypot(p.x - npcHover.tileX, p.y - npcHover.tileY) <= 1.5
+          );
+          const flank = this.game.evaluatePlayerFlanking(npcHover);
+          const lineVisual = classifyCombatTargetLine({
+            inRange,
+            hasEnoughAp,
+            hasCover: enemyHasCover,
+            isRanged,
+            flankingActive: flank.active
+          });
+
+          const sx = playerScr.x;
+          const sy = playerScr.y - 26;
+          const ex = enemyScr.x;
+          const ey = enemyScr.y - 26;
+          const arcLift = isRanged ? Math.min(34, Math.hypot(ex - sx, ey - sy) * 0.14) : 4;
+          const segs = 12;
+          for (let i = 0; i < segs; i += 2) {
+            const t0 = i / segs;
+            const t1 = Math.min(1, (i + 1.15) / segs);
+            const x0 = sx + (ex - sx) * t0;
+            const y0 = sy + (ey - sy) * t0 - Math.sin(t0 * Math.PI) * arcLift;
+            const x1 = sx + (ex - sx) * t1;
+            const y1 = sy + (ey - sy) * t1 - Math.sin(t1 * Math.PI) * arcLift;
+            this.cursorAndPathGraphics
+              .moveTo(x0, y0)
+              .lineTo(x1, y1)
+              .stroke({ color: lineVisual.color, width: 2.3, alpha: 0.88 });
+          }
+          this.cursorAndPathGraphics
+            .circle(ex, ey, 5.5)
+            .fill({ color: lineVisual.color, alpha: 0.25 })
+            .stroke({ color: lineVisual.color, width: 1.8, alpha: 0.92 });
+
+          const badgeText = this.displayPool.text(
+            `${lineVisual.label} · ${dist.toFixed(1)}m`,
+            'combat_target_line_badge',
+            () => ({
+              fontFamily: 'Inter, system-ui, sans-serif',
+              fontSize: 11,
+              fontWeight: '700',
+              fill: '#f8fafc',
+              stroke: { color: '#0f172a', width: 3 }
+            })
+          );
+          badgeText.anchor.set(0.5, 1);
+          badgeText.position.set((sx + ex) * 0.5, (sy + ey) * 0.5 - arcLift - 8);
+          this.debugOverlayContainer.addChild(badgeText);
+        }
       } else {
         // Organic circular/elliptical ground reticle during exploration (no blocky grid diamond)
         const pulse = 1.0 + Math.sin(this.elapsedSeconds * 5.0) * 0.06;
