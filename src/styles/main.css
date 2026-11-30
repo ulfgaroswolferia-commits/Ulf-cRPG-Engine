@@ -6763,6 +6763,38 @@ body,
   }
 }
 
+@media (max-height: 500px) and (orientation: landscape) {
+  .dialogue-modal {
+    width: calc(100vw - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+    height: calc(100dvh - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    max-height: calc(100dvh - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .dialogue-inner {
+    flex-direction: row;
+    flex: 1 1 auto;
+    min-height: 0;
+    gap: 10px;
+    overflow: hidden;
+  }
+
+  .dialogue-portrait-col {
+    flex: 0 0 88px;
+    width: 88px;
+  }
+
+  .dialogue-content-col {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
 @media (max-width: 520px) {
   #hud-root .bottom-hud.combat-mode-active {
     flex-wrap: wrap;

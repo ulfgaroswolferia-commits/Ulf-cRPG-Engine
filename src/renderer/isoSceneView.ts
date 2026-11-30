@@ -1002,9 +1002,25 @@ export class IsoSceneView {
   public hoveredWorldTile: { x: number; y: number; z: number } | null = null;
   public isHighlightAltHeld = false;
   public isHighlightPinned = false;
+  private pendingTouchCombatPreview: { x: number; y: number } | null = null;
+  private touchTapRipples: Array<{
+    x: number;
+    y: number;
+    z: number;
+    life: number;
+    maxLife: number;
+    color: number;
+  }> = [];
 
   public isInteractiveHighlightActive(): boolean {
     return this.isHighlightAltHeld || this.isHighlightPinned;
+  }
+
+  public spawnTouchTapRipple(x: number, y: number, z: number, color = 0xf5c451): void {
+    this.touchTapRipples.push({ x, y, z, life: 0, maxLife: 0.48, color });
+    if (this.touchTapRipples.length > 8) {
+      this.touchTapRipples.shift();
+    }
   }
   public lastBakeDurationMs = 1.2;
   public fps = 60;
@@ -1276,6 +1292,13 @@ export class IsoSceneView {
       this.targetZoom = 0.85;
     }
 
+    const isCoarsePointer =
+      typeof window !== 'undefined' &&
+      (window.matchMedia?.('(pointer: coarse)').matches || (navigator?.maxTouchPoints ?? 0) > 0);
+    if (isCoarsePointer) {
+      this.isHighlightPinned = true;
+    }
+
     this.centerCameraOnPlayer();
 
     this.floorLayer.addChild(this.floorStaticLayer, this.floorDynamicLayer);
@@ -1312,6 +1335,17 @@ export class IsoSceneView {
         this.elapsedSeconds += dt;
         if (this.screenShakeTimer > 0) {
           this.screenShakeTimer = Math.max(0, this.screenShakeTimer - dt);
+        }
+        if (this.touchTapRipples.length > 0) {
+          for (let i = this.touchTapRipples.length - 1; i >= 0; i -= 1) {
+            this.touchTapRipples[i].life += dt;
+            if (this.touchTapRipples[i].life >= this.touchTapRipples[i].maxLife) {
+              this.touchTapRipples.splice(i, 1);
+            }
+          }
+        }
+        if (!this.game.combatState.active && this.pendingTouchCombatPreview) {
+          this.pendingTouchCombatPreview = null;
         }
         this.lastFrameDt = dt;
         const viewportW = this.app.screen?.width || window.innerWidth || 1280;
@@ -3067,7 +3101,46 @@ export class IsoSceneView {
         const tapY = e.clientY;
         touchTapCandidate = null;
         if (shouldTap) {
-          executePrimaryInteractAt(tapX, tapY, true);
+          if (this.game.combatState.active && this.activeTool === 'interact') {
+            this.updateHoveredTileFromPointer(tapX, tapY);
+            const fallback = findTouchTargetNearScreenPoint(tapX, tapY);
+            const matchedHostile = fallback.hostileNpcId
+              ? this.game.npcs.find((n) => n.id === fallback.hostileNpcId)
+              : undefined;
+            const previewX = matchedHostile?.tileX ?? this.hoveredWorldTile?.x;
+            const previewY = matchedHostile?.tileY ?? this.hoveredWorldTile?.y;
+            const previewZ = matchedHostile?.z ?? this.hoveredWorldTile?.z ?? 0;
+
+            if (previewX !== undefined && previewY !== undefined) {
+              this.hoveredWorldTile = { x: previewX, y: previewY, z: previewZ };
+              const sameAsPending =
+                this.pendingTouchCombatPreview &&
+                this.pendingTouchCombatPreview.x === previewX &&
+                this.pendingTouchCombatPreview.y === previewY;
+              if (sameAsPending) {
+                this.pendingTouchCombatPreview = null;
+                this.spawnTouchTapRipple(previewX, previewY, previewZ, matchedHostile ? 0xef4444 : 0xf5c451);
+                executePrimaryInteractAt(tapX, tapY, true);
+              } else {
+                this.pendingTouchCombatPreview = { x: previewX, y: previewY };
+                this.spawnTouchTapRipple(previewX, previewY, previewZ, 0x38bdf8);
+                this.onUiStateChange?.();
+              }
+            }
+          } else {
+            this.pendingTouchCombatPreview = null;
+            executePrimaryInteractAt(tapX, tapY, true);
+            if (this.hoveredWorldTile) {
+              this.spawnTouchTapRipple(
+                this.hoveredWorldTile.x,
+                this.hoveredWorldTile.y,
+                this.hoveredWorldTile.z,
+                0xf5c451
+              );
+            }
+          }
+        } else if (touchTapCandidate === null && !isCancel) {
+          this.pendingTouchCombatPreview = null;
         }
       }
     };
@@ -4262,6 +4335,23 @@ export class IsoSceneView {
     this.lightingOverlayGraphics.clear();
 
     const { width: mapW, height: mapH } = this.game.map;
+
+    // Touch tap ground ripple feedback (gold = move/interact, cyan = 1st-tap combat preview, red = attack)
+    if (this.touchTapRipples.length > 0) {
+      for (const r of this.touchTapRipples) {
+        const rotR = toRotatedContinuous(r.x, r.y, mapW, mapH, this.rotation);
+        const scrR = gridToScreen(rotR.rx, rotR.ry, r.z);
+        const p = Math.max(0, Math.min(1, r.life / r.maxLife));
+        const outerRad = 8 + p * 22;
+        const innerRad = 4 + p * 12;
+        const alpha = (1 - p) * 0.85;
+        this.cursorAndPathGraphics
+          .ellipse(scrR.x, scrR.y, outerRad, outerRad * 0.5)
+          .stroke({ color: r.color, width: 2.2, alpha })
+          .ellipse(scrR.x, scrR.y, innerRad, innerRad * 0.5)
+          .stroke({ color: 0xfff8dc, width: 1.2, alpha: alpha * 0.65 });
+      }
+    }
 
     // Persistent dark-Slavic battle ground decals (blood, swamp ichor, spectral ash) beneath shadows & actors
     if (this.bufferMode === 'final_pbr' && this.groundDecals.length > 0) {
