@@ -1002,7 +1002,16 @@ export class IsoSceneView {
   public hoveredWorldTile: { x: number; y: number; z: number } | null = null;
   public isHighlightAltHeld = false;
   public isHighlightPinned = false;
-  private pendingTouchCombatPreview: { x: number; y: number } | null = null;
+  private isMobilePerfProfile = false;
+  private pendingTouchCombatPreview: {
+    x: number;
+    y: number;
+    clientX: number;
+    clientY: number;
+    label: string;
+    isHostile: boolean;
+  } | null = null;
+  private touchCombatExecutor: ((clientX: number, clientY: number) => void) | null = null;
   private touchTapRipples: Array<{
     x: number;
     y: number;
@@ -1014,6 +1023,34 @@ export class IsoSceneView {
 
   public isInteractiveHighlightActive(): boolean {
     return this.isHighlightAltHeld || this.isHighlightPinned;
+  }
+
+  public getPendingTouchCombatPreview(): {
+    x: number;
+    y: number;
+    label: string;
+    isHostile: boolean;
+  } | null {
+    if (!this.pendingTouchCombatPreview || !this.game.combatState.active) return null;
+    const { x, y, label, isHostile } = this.pendingTouchCombatPreview;
+    return { x, y, label, isHostile };
+  }
+
+  public confirmPendingTouchCombatPreview(): void {
+    if (!this.pendingTouchCombatPreview || !this.game.combatState.active) return;
+    const { x, y, clientX, clientY, isHostile } = this.pendingTouchCombatPreview;
+    const z = this.game.map.tiles[y]?.[x]?.z ?? 0;
+    this.pendingTouchCombatPreview = null;
+    this.spawnTouchTapRipple(x, y, z, isHostile ? 0xef4444 : 0xf5c451);
+    this.touchCombatExecutor?.(clientX, clientY);
+    this.onUiStateChange?.();
+  }
+
+  public cancelPendingTouchCombatPreview(): void {
+    if (!this.pendingTouchCombatPreview) return;
+    this.pendingTouchCombatPreview = null;
+    this.hoveredWorldTile = null;
+    this.onUiStateChange?.();
   }
 
   public spawnTouchTapRipple(x: number, y: number, z: number, color = 0xf5c451): void {
@@ -1287,14 +1324,14 @@ export class IsoSceneView {
       containerEl.clientWidth || window.innerWidth || 1280,
       containerEl.clientHeight || window.innerHeight || 720
     );
-    if (minViewportSide <= 480) {
-      this.zoom = 0.85;
-      this.targetZoom = 0.85;
-    }
-
     const isCoarsePointer =
       typeof window !== 'undefined' &&
       (window.matchMedia?.('(pointer: coarse)').matches || (navigator?.maxTouchPoints ?? 0) > 0);
+    this.isMobilePerfProfile = minViewportSide <= 500 || isCoarsePointer;
+    if (minViewportSide <= 500) {
+      this.zoom = 1.05;
+      this.targetZoom = 1.05;
+    }
     if (isCoarsePointer) {
       this.isHighlightPinned = true;
     }
@@ -1312,9 +1349,11 @@ export class IsoSceneView {
     );
     this.app.stage.addChild(this.worldContainer);
 
-    this.postFilter = createAtmosphericPostFilter();
-    if (this.postFilter) {
-      this.app.stage.filters = [this.postFilter];
+    if (!this.isMobilePerfProfile) {
+      this.postFilter = createAtmosphericPostFilter();
+      if (this.postFilter) {
+        this.app.stage.filters = [this.postFilter];
+      }
     }
 
     this.bindInputEvents(this.app.canvas);
@@ -2916,6 +2955,8 @@ export class IsoSceneView {
       this.game.commandPlayerMoveTo(x, y);
     };
 
+    this.touchCombatExecutor = (cx, cy) => executePrimaryInteractAt(cx, cy, true);
+
     canvas.addEventListener('pointerdown', (e) => {
       if (document.querySelector(BLOCKING_MODAL_SELECTOR)) {
         return;
@@ -3122,7 +3163,17 @@ export class IsoSceneView {
                 this.spawnTouchTapRipple(previewX, previewY, previewZ, matchedHostile ? 0xef4444 : 0xf5c451);
                 executePrimaryInteractAt(tapX, tapY, true);
               } else {
-                this.pendingTouchCombatPreview = { x: previewX, y: previewY };
+                const label = matchedHostile
+                  ? `Atakuj: ${matchedHostile.recipe.name}`
+                  : `Idź (${previewX}, ${previewY})`;
+                this.pendingTouchCombatPreview = {
+                  x: previewX,
+                  y: previewY,
+                  clientX: tapX,
+                  clientY: tapY,
+                  label,
+                  isHostile: Boolean(matchedHostile)
+                };
                 this.spawnTouchTapRipple(previewX, previewY, previewZ, 0x38bdf8);
                 this.onUiStateChange?.();
               }
@@ -3413,7 +3464,8 @@ export class IsoSceneView {
 
   private updateParticles(dt: number): void {
     // Spawn atmospheric crackling embers, sparks, ethereal motes, and everyday time-of-day ambient
-    if (!this.reducedMotion && this.particles.length < 150 && Math.random() < 0.75) {
+    const maxParticles = this.isMobilePerfProfile ? 45 : 150;
+    if (!this.reducedMotion && this.particles.length < maxParticles && Math.random() < 0.75) {
       if (
         this.cachedParticleMapRef !== this.game.map ||
         this.cachedParticlePropsLen !== this.game.map.props.length

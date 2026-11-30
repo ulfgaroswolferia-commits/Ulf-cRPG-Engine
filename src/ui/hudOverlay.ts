@@ -2560,6 +2560,16 @@ export class HudOverlay {
       ${inventoryDrawerHtml}
       ${this.buildCharacterDrawerHtml(charTex.portraitDataUrl, attrs)}
       ${this.buildCombatTopBannerHtml()}
+      ${(() => {
+        const preview = this.scene.getPendingTouchCombatPreview();
+        if (!preview) return '';
+        return `
+          <div class="mobile-combat-confirm-pill ${preview.isHostile ? 'is-hostile' : ''}" role="region" aria-label="Potwierdź akcję w walce">
+            <button type="button" class="mobile-confirm-exec-btn" data-action="confirm-touch-combat">✓ ${escapeHtml(preview.label)}</button>
+            <button type="button" class="mobile-confirm-cancel-btn" data-action="cancel-touch-combat" aria-label="Anuluj cel">✕</button>
+          </div>
+        `;
+      })()}
 
       <div class="bottom-hud ${this.game.combatState.active ? 'combat-mode-active' : ''}">
         ${(() => {
@@ -2957,6 +2967,10 @@ export class HudOverlay {
         } else if (action === 'toggle-mobile-hero') {
           this.isMobileHeroExpanded = !this.isMobileHeroExpanded;
           this.render();
+        } else if (action === 'confirm-touch-combat') {
+          this.scene.confirmPendingTouchCombatPreview();
+        } else if (action === 'cancel-touch-combat') {
+          this.scene.cancelPendingTouchCombatPreview();
         } else if (action === 'toggle-chronicle-important-filter') {
           this.chronicleImportantOnly = !this.chronicleImportantOnly;
           this.render();
