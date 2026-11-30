@@ -174,6 +174,8 @@ export class HudOverlay {
   private selectedSkillNodeId = 'witez_hart';
   private isPlaytestInEditor = false;
   private isChronicleExpanded = false;
+  private isMobileTopBarExpanded = false;
+  private isMobileHeroExpanded = false;
   private chronicleImportantOnly = false;
   private isCombatAdvancedOpen = false;
   private isFleeConfirmPending = false;
@@ -2600,7 +2602,7 @@ export class HudOverlay {
             : `<button type="button" class="hud-btn" data-action="use-campfire" title="Podejdź do ogniska">🔥 ${hasRawSausage ? 'Upiecz!' : 'Ognisko'}</button>`;
 
           return `
-        <div class="hero-card">
+        <div class="hero-card ${this.isMobileHeroExpanded ? 'mobile-expanded' : ''}">
           <div class="portrait-frame" title="Kliknij dwukrotnie, aby wycentrować kamerę na bohaterze [F / Home]">
             <img src="${charTex.portraitDataUrl}" alt="Portret Bohatera" class="hero-portrait-img" />
             <span class="armor-badge" title="Pancerz / Obrażenia">🛡️ ${totalArmor} · ⚔️ ${totalAttack}</span>
@@ -2639,6 +2641,14 @@ export class HudOverlay {
               }
             </div>
           </div>
+          <button
+            type="button"
+            class="mobile-hud-toggle-btn mobile-hero-toggle-btn ${pendingPts > 0 ? 'has-levelup' : ''}"
+            data-action="toggle-mobile-hero"
+            aria-expanded="${this.isMobileHeroExpanded ? 'true' : 'false'}"
+            aria-label="${this.isMobileHeroExpanded ? 'Zwiń kartę bohatera' : 'Rozwiń kartę bohatera'}"
+            title="${this.isMobileHeroExpanded ? 'Zwiń kartę bohatera' : 'Rozwiń akcje bohatera'}"
+          >${this.isMobileHeroExpanded ? '✕' : pendingPts > 0 ? `+${pendingPts}` : '▴'}</button>
         </div>`;
         })()}
 
@@ -2824,13 +2834,21 @@ export class HudOverlay {
       ${combatConfirmModalHtml}
       ${combatReportModalHtml}
       ${edgeOverlayHtml}
-      <div class="top-bar">
+      <div class="top-bar ${this.isMobileTopBarExpanded ? 'mobile-expanded' : ''}">
         <div class="brand-block">
           <span class="brand-crest">${this.devMode ? '🛠️' : '❖'}</span>
           <div>
             <div class="world-title">${this.devMode ? `EDYTOR POZIOMÓW <span style="opacity:0.75;font-weight:500;">— ${escapeHtml(this.game.map.name)} (${this.game.map.width}×${this.game.map.height})</span>` : escapeHtml(this.game.map.name)}</div>
             <div class="world-subtitle">${this.devMode ? 'Tryb projektowania mapy: maluj teren LPM, stawiaj obiekty Glionox/Slavic, zmieniaj wysokość Z i eksportuj JSON' : escapeHtml(this.game.map.subtitle)}</div>
           </div>
+          <button
+            type="button"
+            class="mobile-hud-toggle-btn mobile-topbar-toggle-btn"
+            data-action="toggle-mobile-topbar"
+            aria-expanded="${this.isMobileTopBarExpanded ? 'true' : 'false'}"
+            aria-label="${this.isMobileTopBarExpanded ? 'Zwiń pasek menu' : 'Rozwiń pasek menu'}"
+            title="${this.isMobileTopBarExpanded ? 'Zwiń pasek' : 'Rozwiń kompas i menu'}"
+          >${this.isMobileTopBarExpanded ? '✕' : '▾'}</button>
         </div>
 
         <div class="camera-compass-bar">
@@ -2933,6 +2951,12 @@ export class HudOverlay {
           this.render();
         } else if (action === 'toggle-chronicle') {
           this.toggleChronicleExpanded();
+        } else if (action === 'toggle-mobile-topbar') {
+          this.isMobileTopBarExpanded = !this.isMobileTopBarExpanded;
+          this.render();
+        } else if (action === 'toggle-mobile-hero') {
+          this.isMobileHeroExpanded = !this.isMobileHeroExpanded;
+          this.render();
         } else if (action === 'toggle-chronicle-important-filter') {
           this.chronicleImportantOnly = !this.chronicleImportantOnly;
           this.render();

@@ -1267,6 +1267,15 @@ export class IsoSceneView {
     containerEl.innerHTML = '';
     containerEl.appendChild(this.app.canvas);
 
+    const minViewportSide = Math.min(
+      containerEl.clientWidth || window.innerWidth || 1280,
+      containerEl.clientHeight || window.innerHeight || 720
+    );
+    if (minViewportSide <= 480) {
+      this.zoom = 0.85;
+      this.targetZoom = 0.85;
+    }
+
     this.centerCameraOnPlayer();
 
     this.floorLayer.addChild(this.floorStaticLayer, this.floorDynamicLayer);
@@ -2698,13 +2707,98 @@ export class IsoSceneView {
     let pinchLastDist: number | null = null;
     let pinchLastMid: { x: number; y: number } | null = null;
 
-    const executePrimaryInteractAt = (clientX: number, clientY: number): void => {
+    const findTouchTargetNearScreenPoint = (
+      clientX: number,
+      clientY: number
+    ): {
+      hostileNpcId?: string;
+      npcId?: string;
+      corpseId?: string;
+      propId?: string;
+    } => {
+      const rect = canvas.getBoundingClientRect();
+      const tapX = clientX - rect.left;
+      const tapY = clientY - rect.top;
+      const mapW = this.game.map.width;
+      const mapH = this.game.map.height;
+
+      const toCanvasPoint = (wx: number, wy: number, wz: number) => {
+        const rot = toRotatedContinuous(wx, wy, mapW, mapH, this.rotation);
+        const scr = gridToScreen(rot.rx, rot.ry, wz);
+        return {
+          x: scr.x * this.zoom + this.cameraOffsetX,
+          y: scr.y * this.zoom + this.cameraOffsetY
+        };
+      };
+
+      const npcHitRadiusX = Math.max(34, 38 * this.zoom);
+      const npcHitRadiusY = Math.max(46, 52 * this.zoom);
+      let bestHostile: { id: string; score: number } | null = null;
+      let bestNpc: { id: string; score: number } | null = null;
+      let bestCorpse: { id: string; score: number } | null = null;
+
+      for (const npc of this.game.npcs) {
+        const isAlive = !npc.combat || npc.combat.isAlive;
+        const pt = toCanvasPoint(npc.x, npc.y, npc.z);
+        const centerY = isAlive ? pt.y - 26 * this.zoom : pt.y - 10 * this.zoom;
+        const dx = (tapX - pt.x) / npcHitRadiusX;
+        const dy = (tapY - centerY) / (isAlive ? npcHitRadiusY : 32);
+        const distSq = dx * dx + dy * dy;
+        if (distSq > 1) continue;
+
+        if (isAlive) {
+          if (npc.combat?.isHostile && (!bestHostile || distSq < bestHostile.score)) {
+            bestHostile = { id: npc.id, score: distSq };
+          }
+          if (!bestNpc || distSq < bestNpc.score) {
+            bestNpc = { id: npc.id, score: distSq };
+          }
+        } else if (!bestCorpse || distSq < bestCorpse.score) {
+          bestCorpse = { id: npc.id, score: distSq };
+        }
+      }
+
+      if (bestHostile || bestNpc || bestCorpse) {
+        return {
+          hostileNpcId: bestHostile?.id,
+          npcId: bestNpc?.id,
+          corpseId: bestCorpse?.id
+        };
+      }
+
+      const propHitRadiusX = Math.max(32, 36 * this.zoom);
+      const propHitRadiusY = Math.max(32, 36 * this.zoom);
+      let bestProp: { id: string; score: number } | null = null;
+      for (const prop of this.game.map.props) {
+        if (!prop.interactive) continue;
+        const cx = prop.x + (prop.sizeX - 1) * 0.5;
+        const cy = prop.y + (prop.sizeY - 1) * 0.5;
+        const pt = toCanvasPoint(cx, cy, prop.z);
+        const dx = (tapX - pt.x) / propHitRadiusX;
+        const dy = (tapY - (pt.y - 14 * this.zoom)) / propHitRadiusY;
+        const distSq = dx * dx + dy * dy;
+        if (distSq <= 1 && (!bestProp || distSq < bestProp.score)) {
+          bestProp = { id: prop.id, score: distSq };
+        }
+      }
+
+      return { propId: bestProp?.id };
+    };
+
+    const executePrimaryInteractAt = (clientX: number, clientY: number, isTouch = false): void => {
       this.isManualCameraPanning = false;
       this.updateHoveredTileFromPointer(clientX, clientY);
-      if (!this.hoveredWorldTile) return;
-      const { x, y } = this.hoveredWorldTile;
+      const touchFallback =
+        isTouch && this.activeTool === 'interact'
+          ? findTouchTargetNearScreenPoint(clientX, clientY)
+          : null;
+
+      if (!this.hoveredWorldTile && !touchFallback) return;
+      const x = this.hoveredWorldTile?.x ?? -999;
+      const y = this.hoveredWorldTile?.y ?? -999;
 
       if (this.activeTool !== 'interact') {
+        if (!this.hoveredWorldTile) return;
         const isContinuousTool =
           this.activeTool === 'paint_terrain' ||
           this.activeTool === 'raise_elevation' ||
@@ -2721,13 +2815,17 @@ export class IsoSceneView {
       }
 
       if (this.explorationAttackMode && !this.game.combatState.active) {
-        const hostileAtTile = this.game.npcs.find(
-          (n) =>
-            n.tileX === x &&
-            n.tileY === y &&
-            n.combat?.isHostile &&
-            n.combat.isAlive
-        );
+        const hostileAtTile =
+          this.game.npcs.find(
+            (n) =>
+              n.tileX === x &&
+              n.tileY === y &&
+              n.combat?.isHostile &&
+              n.combat.isAlive
+          ) ??
+          (touchFallback?.hostileNpcId
+            ? this.game.npcs.find((n) => n.id === touchFallback.hostileNpcId)
+            : undefined);
         this.explorationAttackMode = false;
         if (hostileAtTile) {
           this.game.commandAttackEnemyFromExploration(hostileAtTile.id);
@@ -2739,25 +2837,37 @@ export class IsoSceneView {
       }
 
       // Standard cRPG interaction / movement
-      const npcAtTile = this.game.npcs.find(
-        (n) => n.tileX === x && n.tileY === y && (!n.combat || n.combat.isAlive)
-      );
+      const npcAtTile =
+        this.game.npcs.find(
+          (n) => n.tileX === x && n.tileY === y && (!n.combat || n.combat.isAlive)
+        ) ??
+        (touchFallback?.npcId
+          ? this.game.npcs.find((n) => n.id === touchFallback.npcId)
+          : undefined);
       if (npcAtTile) {
         this.game.commandTalkToNpc(npcAtTile.id);
         this.onUiStateChange?.();
         return;
       }
 
-      const deadNpcAtTile = this.game.npcs.find(
-        (n) => n.tileX === x && n.tileY === y && n.combat && !n.combat.isAlive
-      );
+      const deadNpcAtTile =
+        this.game.npcs.find(
+          (n) => n.tileX === x && n.tileY === y && n.combat && !n.combat.isAlive
+        ) ??
+        (touchFallback?.corpseId
+          ? this.game.npcs.find((n) => n.id === touchFallback.corpseId)
+          : undefined);
       if (deadNpcAtTile) {
         this.game.commandLootCorpse(deadNpcAtTile.id);
         this.onUiStateChange?.();
         return;
       }
 
-      const propAtTile = this.game.getPropAtTile(x, y);
+      const propAtTile =
+        (this.hoveredWorldTile ? this.game.getPropAtTile(x, y) : undefined) ??
+        (touchFallback?.propId
+          ? this.game.map.props.find((p) => p.id === touchFallback.propId)
+          : undefined);
       if (propAtTile && propAtTile.interactive) {
         const prevMapId = this.game.map.id;
         this.game.commandInteractWithProp(propAtTile.id);
@@ -2768,6 +2878,7 @@ export class IsoSceneView {
         return;
       }
 
+      if (!this.hoveredWorldTile) return;
       this.game.commandPlayerMoveTo(x, y);
     };
 
@@ -2848,9 +2959,19 @@ export class IsoSceneView {
             x: (pts[0].x + pts[1].x) * 0.5,
             y: (pts[0].y + pts[1].y) * 0.5
           };
+          const rect = canvas.getBoundingClientRect();
+          const anchorX = mid.x - rect.left;
+          const anchorY = mid.y - rect.top;
           if (pinchLastDist !== null && pinchLastDist > 8) {
             const scaleRatio = dist / pinchLastDist;
-            this.targetZoom = Math.min(1.65, Math.max(0.55, this.targetZoom * scaleRatio));
+            const nextZoom = Math.min(1.85, Math.max(0.55, this.zoom * scaleRatio));
+            const appliedRatio = nextZoom / this.zoom;
+            this.zoom = nextZoom;
+            this.targetZoom = nextZoom;
+            this.zoomAnchorX = null;
+            this.zoomAnchorY = null;
+            this.cameraOffsetX = anchorX - (anchorX - this.cameraOffsetX) * appliedRatio;
+            this.cameraOffsetY = anchorY - (anchorY - this.cameraOffsetY) * appliedRatio;
           }
           if (pinchLastMid !== null) {
             this.cameraOffsetX += mid.x - pinchLastMid.x;
@@ -2946,10 +3067,20 @@ export class IsoSceneView {
         const tapY = e.clientY;
         touchTapCandidate = null;
         if (shouldTap) {
-          executePrimaryInteractAt(tapX, tapY);
+          executePrimaryInteractAt(tapX, tapY, true);
         }
       }
     };
+
+    window.addEventListener('resize', () => {
+      if (!this.isManualCameraPanning) {
+        requestAnimationFrame(() => {
+          if (!this.isManualCameraPanning) {
+            this.centerCameraOnPlayer();
+          }
+        });
+      }
+    }, { signal });
 
     window.addEventListener('pointerup', (e) => {
       handleTouchPointerEnd(e, false);

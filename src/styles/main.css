@@ -33,13 +33,17 @@
 html,
 body,
 #app {
-  width: 100vw;
+  width: 100%;
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
   background: #080a0f;
   color: var(--text-primary);
   font-family: var(--font-sans);
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 #viewport-container {
@@ -6447,15 +6451,189 @@ body,
   color: #fca5a5;
 }
 
-@media (max-width: 680px) {
-  #hud-root .bottom-hud .chronicle-log:not(.expanded) {
-    box-sizing: border-box;
-    flex: 0 0 44px;
+.mobile-hud-toggle-btn {
+  display: none;
+}
+
+@media (max-width: 720px), (max-height: 500px) {
+  .mobile-hud-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    border: 1px solid rgba(229, 189, 104, 0.52);
+    background: rgba(28, 34, 48, 0.94);
+    color: #f6e1b4;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .mobile-hero-toggle-btn.has-levelup {
+    border-color: #f5c451;
+    background: linear-gradient(180deg, rgba(196, 146, 46, 0.7), rgba(112, 76, 18, 0.92));
+    color: #fff8dc;
+    font-size: 11px;
+    box-shadow: 0 0 10px rgba(245, 196, 81, 0.55);
+  }
+
+  /* Collapsed top-bar = compact top-left corner pill (~36px tall) */
+  #hud-root .top-bar {
+    top: calc(6px + env(safe-area-inset-top, 0px));
+    left: calc(8px + env(safe-area-inset-left, 0px));
+    right: auto;
+    width: auto;
+    max-width: min(230px, calc(100vw - 188px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+    height: 36px;
+    padding: 0 6px 0 8px;
+    gap: 6px;
+    border-radius: 9px;
+    z-index: 40;
+  }
+
+  #hud-root .top-bar:not(.mobile-expanded) > :not(.brand-block) {
+    display: none;
+  }
+
+  #hud-root .top-bar.mobile-expanded {
+    right: calc(8px + env(safe-area-inset-right, 0px));
+    max-width: none;
+    height: auto;
+    min-height: 38px;
+    padding: 6px 8px;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    row-gap: 6px;
+    z-index: 950;
+  }
+
+  #hud-root .top-bar .brand-block {
+    gap: 6px;
+    max-width: 100%;
+  }
+
+  #hud-root .top-bar .brand-block > div {
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  #hud-root .top-bar .brand-crest {
+    font-size: 14px;
+  }
+
+  #hud-root .top-bar .world-subtitle {
+    display: none;
+  }
+
+  #hud-root .top-bar .world-title {
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  #hud-root .top-bar .compass-btn,
+  #hud-root .top-bar .compass-angle-btn,
+  #hud-root .top-bar .hud-btn {
+    min-height: 30px;
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+
+  #hud-root .bottom-hud {
+    bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+    left: calc(8px + env(safe-area-inset-left, 0px));
+    right: calc(8px + env(safe-area-inset-right, 0px));
+    gap: 8px;
+  }
+
+  /* Collapsed hero-card = tiny bottom-left pill (~42px tall) */
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) {
+    padding: 4px 6px;
+    gap: 6px;
+    max-width: 210px;
+    align-items: center;
+    border-radius: 10px;
+  }
+
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) .portrait-frame {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+  }
+
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) .hero-portrait-img {
+    width: 32px;
+    height: 32px;
+    object-fit: cover;
+  }
+
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) .armor-badge,
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) .hero-header-row,
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) .hero-xp-track,
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) .quick-actions,
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) .hero-ap-pill {
+    display: none;
+  }
+
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) .hero-vitals-row {
+    width: 104px;
+  }
+
+  #hud-root .bottom-hud:not(.combat-mode-active) .hero-card:not(.mobile-expanded) .hero-combat-hp-track {
+    height: 18px;
+  }
+
+  /* Expanded hero-card popover on mobile */
+  #hud-root .bottom-hud .hero-card.mobile-expanded {
+    position: relative;
+    z-index: 80;
+    padding: 8px 10px;
+    gap: 8px;
+    max-width: min(336px, calc(100vw - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+    align-items: flex-start;
+  }
+
+  #hud-root .bottom-hud .hero-card.mobile-expanded .portrait-frame {
     width: 44px;
-    min-width: 44px;
-    height: 44px;
-    padding: 4px;
+    height: 58px;
+  }
+
+  #hud-root .bottom-hud .hero-card.mobile-expanded .hero-portrait-img {
+    width: 40px;
+    height: 54px;
+  }
+
+  #hud-root .bottom-hud .hero-card.mobile-expanded .hero-name {
+    font-size: 12px;
+  }
+
+  #hud-root .bottom-hud .hero-card.mobile-expanded .quick-actions {
+    gap: 5px;
+  }
+
+  #hud-root .bottom-hud .hero-card.mobile-expanded .hud-btn {
+    min-height: 34px;
+    min-width: 34px;
+    padding: 5px 8px;
+    font-size: 11.5px;
+  }
+
+  #hud-root .bottom-hud .chronicle-log:not(.expanded),
+  #hud-root .bottom-hud.combat-mode-active .combat-unified-dock .chronicle-log:not(.expanded),
+  #hud-root .bottom-hud.combat-mode-active .combat-unified-dock .combat-live-log:not(.expanded) {
+    box-sizing: border-box;
+    flex: 0 0 42px;
+    width: 42px;
+    min-width: 42px;
+    height: 42px;
+    padding: 3px;
     margin-left: auto;
+    border-radius: 9px;
+    border-left: 1px solid rgba(196, 158, 84, 0.45);
     justify-content: center;
   }
 
@@ -6465,7 +6643,8 @@ body,
   }
 
   #hud-root .bottom-hud .chronicle-log:not(.expanded) .log-header-title,
-  #hud-root .bottom-hud .chronicle-log:not(.expanded) .log-entries {
+  #hud-root .bottom-hud .chronicle-log:not(.expanded) .log-entries,
+  #hud-root .bottom-hud .chronicle-log:not(.expanded) .log-header-controls > :not(.chronicle-toggle-btn) {
     display: none;
   }
 
@@ -6479,7 +6658,122 @@ body,
 
   #hud-root .bottom-hud .chronicle-log:not(.expanded) .chronicle-toggle-btn::before {
     content: '▤';
-    font-size: 18px;
+    font-size: 17px;
     line-height: 1;
+  }
+
+  #hud-root .chronicle-log.expanded,
+  #hud-root .combat-unified-dock .chronicle-log.expanded,
+  #hud-root .combat-unified-dock .combat-live-log.expanded {
+    position: fixed;
+    top: calc(46px + env(safe-area-inset-top, 0px));
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    right: calc(8px + env(safe-area-inset-right, 0px));
+    left: auto;
+    width: min(420px, calc(100vw - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+    height: auto;
+    max-height: calc(100dvh - 56px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    z-index: 960;
+    border-radius: 8px;
+  }
+
+  /* Compact Combat HUD for S24 Landscape & Portrait — maximize arena visibility */
+  #hud-root .combat-top-banner {
+    top: calc(6px + env(safe-area-inset-top, 0px));
+    max-width: calc(100vw - 180px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+    padding: 4px 10px;
+    gap: 2px;
+    border-radius: 8px;
+  }
+
+  #hud-root .combat-top-banner .combat-turn-owner {
+    font-size: 11px;
+  }
+
+  #hud-root .combat-top-banner .combat-round-pill {
+    font-size: 9.5px;
+    padding: 1px 5px;
+  }
+
+  #hud-root .bottom-hud.combat-mode-active {
+    gap: 6px;
+    align-items: flex-end;
+  }
+
+  #hud-root .bottom-hud.combat-mode-active .hero-card {
+    max-width: 136px;
+    padding: 4px 6px;
+    gap: 4px;
+  }
+
+  #hud-root .bottom-hud.combat-mode-active .hero-card .portrait-frame,
+  #hud-root .bottom-hud.combat-mode-active .hero-card .mobile-hero-toggle-btn,
+  #hud-root .bottom-hud.combat-mode-active .hero-card .hero-header-row,
+  #hud-root .bottom-hud.combat-mode-active .hero-card .hero-xp-track,
+  #hud-root .bottom-hud.combat-mode-active .hero-card .quick-actions {
+    display: none;
+  }
+
+  #hud-root .bottom-hud.combat-mode-active .combat-unified-dock {
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 6px;
+    justify-content: flex-end;
+  }
+
+  #hud-root .bottom-hud.combat-mode-active .combat-unified-dock .combat-tactical-bar {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    padding: 4px 7px;
+    gap: 4px;
+    border-radius: 8px;
+    overflow-x: auto;
+  }
+
+  #hud-root .combat-tactical-bar .combat-exec-btn,
+  #hud-root .combat-tactical-bar button {
+    min-height: 32px;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  /* Compact Modals for Short Landscape (e.g. S24 844x390) */
+  .dialogue-backdrop {
+    padding: calc(6px + env(safe-area-inset-top, 0px)) calc(8px + env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px));
+  }
+
+  .dialogue-modal {
+    width: min(760px, calc(100vw - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+    max-height: calc(100dvh - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    padding: 10px 12px;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .inventory-drawer,
+  .character-drawer {
+    max-height: calc(100dvh - 12px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    max-width: calc(100vw - 16px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+  }
+
+  .char-close-btn {
+    min-height: 36px;
+    padding: 6px 14px;
+  }
+}
+
+@media (max-width: 520px) {
+  #hud-root .bottom-hud.combat-mode-active {
+    flex-wrap: wrap;
+  }
+
+  #hud-root .bottom-hud.combat-mode-active .hero-card {
+    max-width: 100%;
+    flex: 1 1 100%;
+  }
+
+  #hud-root .bottom-hud.combat-mode-active .combat-unified-dock {
+    width: 100%;
   }
 }
