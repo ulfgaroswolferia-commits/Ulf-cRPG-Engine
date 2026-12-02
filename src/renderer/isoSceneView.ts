@@ -1099,6 +1099,7 @@ export class IsoSceneView {
       idleFrames: DualPbrTexturePair[];
       attackWindup: DualPbrTexturePair;
       attackStrike: DualPbrTexturePair;
+      attackFollowThrough: DualPbrTexturePair;
       hitRecoil: DualPbrTexturePair;
     }
   >();
@@ -1155,8 +1156,11 @@ export class IsoSceneView {
       stopSettleElapsedSec: number;
       lastMoveScreenDirX: number;
       lastOrientationKey: string;
+      pendingOrientationKey: string;
+      orientationHoldSec: number;
       turnPivotElapsedSec: number;
       lastStepHalfCycle: number;
+      lastWalkFrameIdx: number;
     }
   >();
   private readonly propReactions = new Map<
@@ -2445,6 +2449,7 @@ export class IsoSceneView {
           idleFrames,
           attackWindup: bakePair(atlas.attackWindup),
           attackStrike: bakePair(atlas.attackStrike),
+          attackFollowThrough: bakePair(atlas.attackFollowThrough),
           hitRecoil: bakePair(atlas.hitRecoil)
         });
       } finally {
@@ -2466,6 +2471,7 @@ export class IsoSceneView {
       | { kind: 'idle'; frameIdx: number }
       | { kind: 'attackWindup' }
       | { kind: 'attackStrike' }
+      | { kind: 'attackFollowThrough' }
       | { kind: 'hitRecoil' }
   ): { pair: DualPbrTexturePair; mirrorX: boolean } | null {
     const spec = resolveCustomActorSprite({
@@ -2501,6 +2507,8 @@ export class IsoSceneView {
         pair = loaded.attackWindup;
       } else if (pose.kind === 'attackStrike') {
         pair = loaded.attackStrike;
+      } else if (pose.kind === 'attackFollowThrough') {
+        pair = loaded.attackFollowThrough;
       } else if (pose.kind === 'idle') {
         const idx =
           ((pose.frameIdx % loaded.idleFrames.length) + loaded.idleFrames.length) %
@@ -2697,6 +2705,7 @@ export class IsoSceneView {
         ...atlas.idleFrames,
         atlas.attackWindup,
         atlas.attackStrike,
+        atlas.attackFollowThrough,
         atlas.hitRecoil
       ]) {
         if (seen.has(pair)) continue;
@@ -4008,8 +4017,11 @@ export class IsoSceneView {
             stopSettleElapsedSec: STOP_SETTLE_DURATION_SEC,
             lastMoveScreenDirX: defaultFacingX,
             lastOrientationKey: orientKey,
+            pendingOrientationKey: orientKey,
+            orientationHoldSec: 0,
             turnPivotElapsedSec: TURN_PIVOT_DURATION_SEC,
-            lastStepHalfCycle: Math.floor(actor.animTimer * 0.5)
+            lastStepHalfCycle: Math.floor(actor.animTimer * 0.5),
+            lastWalkFrameIdx: 0
           };
           this.actorVisualMotion.set(actor.id, motion);
         }
@@ -4018,6 +4030,7 @@ export class IsoSceneView {
           motion.locomotionBlend = Math.min(1, motion.locomotionBlend + dt * 9.5);
           motion.movingDurationSec += dt;
           motion.stopSettleElapsedSec = STOP_SETTLE_DURATION_SEC;
+          motion.lastWalkFrameIdx = Math.floor(actor.animTimer * 3.0) % ARTICULATED_FRAME_COUNT;
 
           if (actor.moveDirX || actor.moveDirY) {
             const p0 = toRotatedContinuous(actor.x, actor.y, mapW, mapH, this.rotation);
@@ -4033,8 +4046,11 @@ export class IsoSceneView {
             const sdx = s1.x - s0.x;
             const sdy = s1.y - s0.y;
             const slen = Math.hypot(sdx, sdy);
-            const targetScreenDirX = slen > 0.01 ? sdx / slen : defaultFacingX;
-            motion.lastMoveScreenDirX += (targetScreenDirX - motion.lastMoveScreenDirX) * dirLerp;
+            const rawTargetDirX = slen > 0.01 ? sdx / slen : defaultFacingX;
+            // Directional deadband prevents left/right ping-pong on near-vertical N/S isometric steps
+            if (Math.abs(rawTargetDirX) >= 0.14) {
+              motion.lastMoveScreenDirX += (rawTargetDirX - motion.lastMoveScreenDirX) * dirLerp;
+            }
           } else {
             motion.lastMoveScreenDirX += (defaultFacingX - motion.lastMoveScreenDirX) * dirLerp;
           }
@@ -4054,7 +4070,7 @@ export class IsoSceneView {
             }
           }
         } else {
-          motion.locomotionBlend = Math.max(0, motion.locomotionBlend - dt * 10.5);
+          motion.locomotionBlend = Math.max(0, motion.locomotionBlend - dt * 8.5);
           if (motion.wasMoving) {
             if (motion.movingDurationSec > 0.08 && isAlive && archetype !== 'hover') {
               motion.stopSettleElapsedSec = 0.001;
@@ -4079,6 +4095,21 @@ export class IsoSceneView {
               motion.stopSettleElapsedSec + dt
             );
           }
+          // Smoothly guide remaining walk frame toward nearest planted neutral frame (0 or 6)
+          if (motion.locomotionBlend > 0.05 && motion.lastWalkFrameIdx !== 0) {
+            const f = motion.lastWalkFrameIdx;
+            if (f <= 3) {
+              motion.lastWalkFrameIdx = Math.max(0, f - 1);
+            } else if (f >= 9) {
+              motion.lastWalkFrameIdx = (f + 1) % ARTICULATED_FRAME_COUNT;
+            } else if (f < 6) {
+              motion.lastWalkFrameIdx = f + 1;
+            } else if (f > 6) {
+              motion.lastWalkFrameIdx = f - 1;
+            } else {
+              motion.lastWalkFrameIdx = 0;
+            }
+          }
           motion.lastStepHalfCycle = Math.floor(actor.animTimer * 0.5);
         }
 
@@ -4090,9 +4121,22 @@ export class IsoSceneView {
             motion.turnPivotElapsedSec + dt
           );
         }
+        // Directional hysteresis: require 45ms stability before firing a new shoulder turn-pivot
         if (isAlive && motion.lastOrientationKey !== orientKey) {
-          motion.turnPivotElapsedSec = 0;
-          motion.lastOrientationKey = orientKey;
+          if (motion.pendingOrientationKey === orientKey) {
+            motion.orientationHoldSec += dt;
+            if (motion.orientationHoldSec >= 0.045 || !isMoving) {
+              motion.turnPivotElapsedSec = 0;
+              motion.lastOrientationKey = orientKey;
+              motion.orientationHoldSec = 0;
+            }
+          } else {
+            motion.pendingOrientationKey = orientKey;
+            motion.orientationHoldSec = dt;
+          }
+        } else {
+          motion.pendingOrientationKey = orientKey;
+          motion.orientationHoldSec = 0;
         }
       }
     }
@@ -6014,8 +6058,10 @@ export class IsoSceneView {
             | { kind: 'idle'; frameIdx: number }
             | { kind: 'attackWindup' }
             | { kind: 'attackStrike' }
+            | { kind: 'attackFollowThrough' }
             | { kind: 'hitRecoil' };
 
+          const preMotion = this.actorVisualMotion.get(actor.id);
           if (isDead || this.reducedMotion) {
             customPose = { kind: 'walk', frameIdx: 0 };
           } else if (actor.hitRecoilTimer && actor.hitRecoilTimer > 0) {
@@ -6026,9 +6072,11 @@ export class IsoSceneView {
             customPose =
               progress < 0.24
                 ? { kind: 'attackWindup' }
-                : progress < 0.72
+                : progress < 0.68
                   ? { kind: 'attackStrike' }
-                  : { kind: 'idle', frameIdx: 0 };
+                  : progress < 0.92
+                    ? { kind: 'attackFollowThrough' }
+                    : { kind: 'idle', frameIdx: 0 };
           } else if (isHovering) {
             customPose = {
               kind: 'walk',
@@ -6038,6 +6086,12 @@ export class IsoSceneView {
             customPose = {
               kind: 'walk',
               frameIdx: Math.floor(actor.animTimer * 3.0) % ARTICULATED_FRAME_COUNT
+            };
+          } else if (preMotion && preMotion.locomotionBlend > 0.12 && preMotion.lastWalkFrameIdx !== 0) {
+            // Smooth stride settle: plant feet cleanly toward neutral frame 0 before idle
+            customPose = {
+              kind: 'walk',
+              frameIdx: preMotion.lastWalkFrameIdx
             };
           } else {
             // Subtle living idle (swishing tail / breathing chest with planted feet)
@@ -6295,8 +6349,18 @@ export class IsoSceneView {
                 .ellipse(groundScrX + 2, groundScrY + 2, 12 * bloodPoolScale, 6 * bloodPoolScale)
                 .fill({ color: 0x1a0303, alpha: 0.95 * bloodPoolScale });
             } else {
-              const verticalLiftPx = Math.max(0, groundScrY - actorScrY);
-              const shadowAirScale = Math.max(0.76, 1 - verticalLiftPx * 0.028);
+              const motionForShadow = this.actorVisualMotion.get(actor.id);
+              const shadowBlend = motionForShadow ? motionForShadow.locomotionBlend : 0;
+              const strideAirLift =
+                !this.reducedMotion && shadowBlend > 0.05 && archetype !== 'slither' && !isHovering
+                  ? Math.abs(Math.sin(actor.animTimer * 1.5)) *
+                    (archetype === 'quadruped' ? 4.2 : 2.0) *
+                    shadowBlend
+                  : 0;
+              const verticalLiftPx = Math.max(0, groundScrY - actorScrY) + strideAirLift;
+              const shadowAirScale = Math.max(0.72, 1 - verticalLiftPx * 0.028);
+              const strideShadowStretchX =
+                1 + (archetype === 'quadruped' ? 0.14 : 0.06) * shadowBlend;
               let shadowOffsetX = -8;
               let shadowOffsetY = 4;
               if (screenLights.length > 0) {
@@ -6316,16 +6380,21 @@ export class IsoSceneView {
                 shadowOffsetY = (dy / len) * 7;
               }
 
-              // Layer 1: Dense tight contact shadow directly beneath feet (scales subtly with jump/hover height)
+              // Layer 1: Dense tight contact shadow directly beneath feet (scales with jump/gallop/hover height)
               shadowGfx
-                .ellipse(groundScrX, groundScrY + 1, 13 * shadowAirScale, 6.5 * shadowAirScale)
+                .ellipse(
+                  groundScrX,
+                  groundScrY + 1,
+                  13 * shadowAirScale * strideShadowStretchX,
+                  6.5 * shadowAirScale
+                )
                 .fill({ color: 0x010204, alpha: 0.44 * shadowAirScale });
               // Layer 2: Directional penumbra cast shadow away from light
               shadowGfx
                 .ellipse(
                   groundScrX + shadowOffsetX * 0.55,
                   groundScrY + shadowOffsetY * 0.55,
-                  20 * shadowAirScale,
+                  20 * shadowAirScale * strideShadowStretchX,
                   10 * shadowAirScale
                 )
                 .fill({ color: 0x030509, alpha: 0.20 * shadowAirScale });

@@ -8,6 +8,7 @@ export interface ArticulatedActorRgbaAtlas {
   idleFrames: Uint8ClampedArray[];
   attackWindup: Uint8ClampedArray;
   attackStrike: Uint8ClampedArray;
+  attackFollowThrough: Uint8ClampedArray;
   hitRecoil: Uint8ClampedArray;
 }
 
@@ -102,6 +103,76 @@ function blitRotatedLayer(
       const rx = x - dx - pivotX;
       const sx = rx * cosA - ry * sinA + pivotX;
       const sy = rx * sinA + ry * cosA + pivotY;
+      const [sr, sg, sb, sa] = samplePremult(layer, w, h, sx, sy);
+      if (sa < 0.015) continue;
+
+      const idx = (y * w + x) * 4;
+      const da = dst[idx + 3] / 255;
+      const outA = sa + da * (1 - sa);
+      if (outA < 0.001) continue;
+
+      const rr = Math.min(255, sr * shade);
+      const rg = Math.min(255, sg * shade);
+      const rb = Math.min(255, sb * shade);
+
+      dst[idx] = Math.round((rr * sa + dst[idx] * da * (1 - sa)) / outA);
+      dst[idx + 1] = Math.round((rg * sa + dst[idx + 1] * da * (1 - sa)) / outA);
+      dst[idx + 2] = Math.round((rb * sa + dst[idx + 2] * da * (1 - sa)) / outA);
+      dst[idx + 3] = Math.min(255, Math.round(outA * 255));
+    }
+  }
+}
+
+/**
+ * Alpha-over composites a leg layer with rigid hip/shoulder rotation around (pivotX, pivotY)
+ * PLUS a smooth C1 knee/hock bend-warp below `kneeY` so paws tuck organically during lift
+ * with zero hard-cut joint seam.
+ */
+function blitBentLegLayer(
+  dst: Uint8ClampedArray,
+  layer: Uint8ClampedArray,
+  w: number,
+  h: number,
+  pivotX: number,
+  pivotY: number,
+  hipAngleRad: number,
+  kneeY: number,
+  bendSpanPx: number,
+  kneeBendRad: number,
+  dx: number,
+  dy: number,
+  shade = 1.0
+): void {
+  if (Math.abs(kneeBendRad) < 0.004) {
+    blitRotatedLayer(dst, layer, w, h, pivotX, pivotY, hipAngleRad, dx, dy, shade);
+    return;
+  }
+  const cosH = Math.cos(-hipAngleRad);
+  const sinH = Math.sin(-hipAngleRad);
+  const kneeEdge0 = kneeY - bendSpanPx * 0.45;
+  const kneeEdge1 = kneeY + bendSpanPx * 0.65;
+
+  for (let y = 0; y < h; y++) {
+    const ry = y - dy - pivotY;
+    for (let x = 0; x < w; x++) {
+      const rx = x - dx - pivotX;
+      // Inverse rigid hip rotation into leg-local space
+      const lx = rx * cosH - ry * sinH + pivotX;
+      const ly = rx * sinH + ry * cosH + pivotY;
+
+      let sx = lx;
+      let sy = ly;
+      if (ly > kneeEdge0) {
+        const bendT = smoothstep(kneeEdge0, kneeEdge1, ly);
+        const bAngle = -kneeBendRad * bendT;
+        const cosB = Math.cos(bAngle);
+        const sinB = Math.sin(bAngle);
+        const kx = lx - pivotX;
+        const ky = ly - kneeY;
+        sx = kx * cosB - ky * sinB + pivotX;
+        sy = kx * sinB + ky * cosB + kneeY;
+      }
+
       const [sr, sg, sb, sa] = samplePremult(layer, w, h, sx, sy);
       if (sa < 0.015) continue;
 
@@ -235,15 +306,17 @@ interface CutoutLegSpec {
   layer: Uint8ClampedArray;
   pivotX: number;
   pivotY: number;
+  kneeY: number;
   phaseOffset: number;
   isFar: boolean;
+  isFront: boolean;
 }
 
 /**
  * Builds a multi-layer cut-out skeletal animation (12 smooth frames) for quadrupeds (wolf, hound, boar):
- * - Separates torso, tail, and independent front/hind near & far legs
- * - Applies true diagonal quadrupedal gallop/trot phase offsets so legs genuinely scissor past each other
- * - Draws far-side legs behind the torso with subtle depth shading (0.86) and near-side legs in front
+ * - Separates torso, tail, independent head/neck, and independent front/hind near & far legs
+ * - Applies true diagonal quadrupedal gallop/trot phase offsets with smooth knee/hock bend-warp
+ * - Draws far-side legs behind the torso with subtle depth shading (0.84-0.85) and near-side legs in front
  */
 function synthesizeQuadrupedCutoutAtlas(
   srcRgba: Uint8ClampedArray,
@@ -254,8 +327,14 @@ function synthesizeQuadrupedCutoutAtlas(
   const frame0 = new Uint8ClampedArray(srcRgba);
   const legCutY = bounds.minY + bounds.bh * 0.60;
   const socketOverlapPx = Math.max(4, bounds.bh * 0.085);
+  const legSpanPx = Math.max(10, bounds.maxY - legCutY);
+  const kneeY = legCutY + legSpanPx * 0.44;
+  const bendSpanPx = Math.max(5, legSpanPx * 0.42);
   const tailCutX = bounds.minX + bounds.bw * 0.24;
   const tailBotY = bounds.minY + bounds.bh * 0.66;
+  // Independent head/neck zone on the right (facing right by default on both _front and _back)
+  const headCutX = bounds.minX + bounds.bw * 0.65;
+  const headBotY = bounds.minY + bounds.bh * 0.64;
   // Protect low-hanging snouts/tusks (e.g. boar) on the far right from being grabbed by front leg mask
   const snoutProtectX = bounds.minX + bounds.bw * 0.82;
   const snoutProtectY = bounds.minY + bounds.bh * 0.78;
@@ -280,7 +359,7 @@ function synthesizeQuadrupedCutoutAtlas(
     ];
   }
 
-  // Ensure each pair has both a near and a far leg (if 1 cluster found, split its width or mirror a far twin)
+  // Ensure each pair has both a near and a far leg (if 1 cluster found, create an offset far-side leg twin)
   const buildPair = (
     clusters: LegCluster[],
     isFront: boolean
@@ -305,7 +384,7 @@ function synthesizeQuadrupedCutoutAtlas(
             (1 - smoothstep(maxBound - 2, maxBound + 2, x));
           return vy * hx;
         });
-        return { layer, pivotX: c.centerX, pivotY, phaseOffset, isFar };
+        return { layer, pivotX: c.centerX, pivotY, kneeY, phaseOffset, isFar, isFront };
       };
 
       // In 3/4 view facing right: front-rightmost is far front leg, front-leftmost is near front leg
@@ -317,26 +396,83 @@ function synthesizeQuadrupedCutoutAtlas(
         specs.push(makeLeg(leftC, bounds.minX - 4, splitX, false, Math.PI));
       }
     } else {
-      // Single cluster in this half: extract it as near leg AND create a slightly offset far-side leg twin!
+      // Single cluster in this half:
+      // - If wide (>= 14% of silhouette width), it already contains both legs side-by-side -> split cleanly down center!
+      // - Only if truly narrow (< 14% width, single overlapped leg column) create an offset far-side twin.
       const c = clusters[0];
+      const clusterW = c.maxX - c.minX;
       const minB = isFront ? midX - 2 : bounds.minX - 4;
       const maxB = isFront ? snoutProtectX : midX + 2;
-      const layer = extractMaskedLayer(srcRgba, w, h, (x, y) => {
-        if (y < legCutY - socketOverlapPx) return 0;
-        if (isFront && x > snoutProtectX && y < snoutProtectY) return 0;
-        const vy = smoothstep(legCutY - socketOverlapPx, legCutY + socketOverlapPx * 0.5, y);
-        const hx =
-          smoothstep(minB - 2, minB + 2, x) *
-          (1 - smoothstep(maxB - 2, maxB + 2, x));
-        return vy * hx;
-      });
-      specs.push({
-        layer,
-        pivotX: c.centerX,
-        pivotY,
-        phaseOffset: isFront ? 0 : Math.PI,
-        isFar: false
-      });
+
+      if (clusterW >= bounds.bw * 0.14) {
+        const splitX = c.centerX;
+        const leftLayer = extractMaskedLayer(srcRgba, w, h, (x, y) => {
+          if (y < legCutY - socketOverlapPx) return 0;
+          if (isFront && x > snoutProtectX && y < snoutProtectY) return 0;
+          const vy = smoothstep(legCutY - socketOverlapPx, legCutY + socketOverlapPx * 0.5, y);
+          const hx =
+            smoothstep(minB - 2, minB + 2, x) *
+            (1 - smoothstep(splitX - 2, splitX + 2, x));
+          return vy * hx;
+        });
+        const rightLayer = extractMaskedLayer(srcRgba, w, h, (x, y) => {
+          if (y < legCutY - socketOverlapPx) return 0;
+          if (isFront && x > snoutProtectX && y < snoutProtectY) return 0;
+          const vy = smoothstep(legCutY - socketOverlapPx, legCutY + socketOverlapPx * 0.5, y);
+          const hx =
+            smoothstep(splitX - 2, splitX + 2, x) *
+            (1 - smoothstep(maxB - 2, maxB + 2, x));
+          return vy * hx;
+        });
+        const leftPivotX = (c.minX + splitX) * 0.5;
+        const rightPivotX = (splitX + c.maxX) * 0.5;
+        specs.push({
+          layer: rightLayer,
+          pivotX: rightPivotX,
+          pivotY,
+          kneeY,
+          phaseOffset: isFront ? Math.PI * 0.78 : Math.PI * 1.78,
+          isFar: true,
+          isFront
+        });
+        specs.push({
+          layer: leftLayer,
+          pivotX: leftPivotX,
+          pivotY,
+          kneeY,
+          phaseOffset: isFront ? 0 : Math.PI,
+          isFar: false,
+          isFront
+        });
+      } else {
+        const layer = extractMaskedLayer(srcRgba, w, h, (x, y) => {
+          if (y < legCutY - socketOverlapPx) return 0;
+          if (isFront && x > snoutProtectX && y < snoutProtectY) return 0;
+          const vy = smoothstep(legCutY - socketOverlapPx, legCutY + socketOverlapPx * 0.5, y);
+          const hx =
+            smoothstep(minB - 2, minB + 2, x) *
+            (1 - smoothstep(maxB - 2, maxB + 2, x));
+          return vy * hx;
+        });
+        specs.push({
+          layer,
+          pivotX: c.centerX + (isFront ? 3 : 2),
+          pivotY,
+          kneeY,
+          phaseOffset: isFront ? Math.PI * 0.78 : Math.PI * 1.78,
+          isFar: true,
+          isFront
+        });
+        specs.push({
+          layer,
+          pivotX: c.centerX,
+          pivotY,
+          kneeY,
+          phaseOffset: isFront ? 0 : Math.PI,
+          isFar: false,
+          isFront
+        });
+      }
     }
     return specs;
   };
@@ -356,31 +492,51 @@ function synthesizeQuadrupedCutoutAtlas(
     return hx * vy;
   });
 
-  // Extract torso layer (everything above legCutY + protected snout/tusks, softly feathered downward)
+  // Extract independent head/neck layer (far right upper region + protected low snout/tusks)
+  const headMaskWeight = (x: number, y: number): number => {
+    if (x < headCutX - 5) return 0;
+    const hx = smoothstep(headCutX - 4, headCutX + 5, x);
+    if (x > snoutProtectX && y < snoutProtectY) return hx;
+    const vy = 1 - smoothstep(headBotY - 5, headBotY + 5, y);
+    return hx * vy;
+  };
+  const headLayer = extractMaskedLayer(srcRgba, w, h, headMaskWeight);
+
+  // Extract torso layer (everything above legCutY minus tail & head, softly feathered downward)
   const torsoLayer = extractMaskedLayer(srcRgba, w, h, (x, y) => {
-    if (x > snoutProtectX && y < snoutProtectY) return 1;
-    const legCutMask = 1 - smoothstep(legCutY - 2, legCutY + socketOverlapPx * 0.85, y);
+    const legCutMask =
+      x > snoutProtectX && y < snoutProtectY
+        ? 1
+        : 1 - smoothstep(legCutY - 2, legCutY + socketOverlapPx * 0.85, y);
     const tailCutMask =
       x < tailCutX && y < tailBotY
         ? smoothstep(tailCutX - 5, tailCutX + 2, x)
         : 1;
-    return legCutMask * tailCutMask;
+    const headCutMask = 1 - headMaskWeight(x, y) * 0.92;
+    return legCutMask * tailCutMask * headCutMask;
   });
 
   const torsoPivotX = bounds.minX + bounds.bw * 0.52;
   const torsoPivotY = bounds.minY + bounds.bh * 0.44;
   const tailPivotX = tailCutX;
   const tailPivotY = bounds.minY + bounds.bh * 0.42;
+  const headPivotX = headCutX + 2;
+  const headPivotY = bounds.minY + bounds.bh * 0.38;
 
   const composeQuadrupedPose = (opts: {
     torsoDy: number;
     torsoDx?: number;
     torsoPitch: number;
     tailAngle: number;
+    headAngle?: number;
+    headDx?: number;
+    headDy?: number;
     farLegAngle: (leg: CutoutLegSpec) => number;
     farLegLift: (leg: CutoutLegSpec) => number;
+    farLegBend?: (leg: CutoutLegSpec) => number;
     nearLegAngle: (leg: CutoutLegSpec) => number;
     nearLegLift: (leg: CutoutLegSpec) => number;
+    nearLegBend?: (leg: CutoutLegSpec) => number;
   }): Uint8ClampedArray => {
     const canvas = new Uint8ClampedArray(w * h * 4);
     const tdx = opts.torsoDx ?? 0;
@@ -397,7 +553,7 @@ function synthesizeQuadrupedCutoutAtlas(
 
     for (const leg of farLegs) {
       const sock = socketOffset(leg.pivotX, leg.pivotY);
-      blitRotatedLayer(
+      blitBentLegLayer(
         canvas,
         leg.layer,
         w,
@@ -405,9 +561,12 @@ function synthesizeQuadrupedCutoutAtlas(
         leg.pivotX,
         leg.pivotY,
         opts.farLegAngle(leg),
+        leg.kneeY,
+        bendSpanPx,
+        opts.farLegBend ? opts.farLegBend(leg) : 0,
         sock.dx,
         sock.dy + opts.farLegLift(leg),
-        0.85
+        0.84
       );
     }
 
@@ -438,9 +597,23 @@ function synthesizeQuadrupedCutoutAtlas(
       1.0
     );
 
+    const headSock = socketOffset(headPivotX, headPivotY);
+    blitRotatedLayer(
+      canvas,
+      headLayer,
+      w,
+      h,
+      headPivotX,
+      headPivotY,
+      opts.torsoPitch + (opts.headAngle ?? 0),
+      headSock.dx + (opts.headDx ?? 0),
+      headSock.dy + (opts.headDy ?? 0),
+      1.0
+    );
+
     for (const leg of nearLegs) {
       const sock = socketOffset(leg.pivotX, leg.pivotY);
-      blitRotatedLayer(
+      blitBentLegLayer(
         canvas,
         leg.layer,
         w,
@@ -448,6 +621,9 @@ function synthesizeQuadrupedCutoutAtlas(
         leg.pivotX,
         leg.pivotY,
         opts.nearLegAngle(leg),
+        leg.kneeY,
+        bendSpanPx,
+        opts.nearLegBend ? opts.nearLegBend(leg) : 0,
         sock.dx,
         sock.dy + opts.nearLegLift(leg),
         1.0
@@ -463,21 +639,32 @@ function synthesizeQuadrupedCutoutAtlas(
     const torsoDy = -Math.abs(Math.sin(theta)) * (bounds.bh * 0.042);
     const torsoPitch = Math.sin(theta) * 0.055;
     const tailAngle = -Math.sin(theta + 0.5) * 0.24;
+    // Biological head stabilization: counter-rotates against spine pitch so eyes stay level
+    const headAngle = -torsoPitch * 0.68 + Math.sin(theta + 0.45) * 0.025;
 
     walkFrames.push(
       composeQuadrupedPose({
         torsoDy,
         torsoPitch,
         tailAngle,
-        farLegAngle: (leg) => -Math.sin(theta + leg.phaseOffset) * 0.40,
+        headAngle,
+        farLegAngle: (leg) => -Math.sin(theta + leg.phaseOffset) * 0.39,
         farLegLift: (leg) => -Math.max(0, Math.sin(theta + leg.phaseOffset)) * (bounds.bh * 0.055),
-        nearLegAngle: (leg) => -Math.sin(theta + leg.phaseOffset) * 0.42,
-        nearLegLift: (leg) => -Math.max(0, Math.sin(theta + leg.phaseOffset)) * (bounds.bh * 0.06)
+        farLegBend: (leg) => {
+          const lift = Math.max(0, Math.sin(theta + leg.phaseOffset));
+          return (leg.isFront ? 0.30 : -0.26) * lift;
+        },
+        nearLegAngle: (leg) => -Math.sin(theta + leg.phaseOffset) * 0.41,
+        nearLegLift: (leg) => -Math.max(0, Math.sin(theta + leg.phaseOffset)) * (bounds.bh * 0.06),
+        nearLegBend: (leg) => {
+          const lift = Math.max(0, Math.sin(theta + leg.phaseOffset));
+          return (leg.isFront ? 0.33 : -0.28) * lift;
+        }
       })
     );
   }
 
-  // Living idle (4 frames): all 4 paws planted solidly while tail gently swishes & chest breathes
+  // Living idle (4 frames): all 4 paws planted solidly while tail gently swishes, chest breathes & head nods
   const idleFrames: Uint8ClampedArray[] = [frame0];
   for (let i = 1; i < IDLE_ALIVE_FRAME_COUNT; i++) {
     const ph = (i / IDLE_ALIVE_FRAME_COUNT) * Math.PI * 2;
@@ -488,6 +675,7 @@ function synthesizeQuadrupedCutoutAtlas(
         torsoDy: breath * (bounds.bh * 0.012),
         torsoPitch: breath * 0.016,
         tailAngle: swish * 0.22,
+        headAngle: -breath * 0.024,
         farLegAngle: () => 0,
         farLegLift: () => 0,
         nearLegAngle: () => 0,
@@ -496,50 +684,76 @@ function synthesizeQuadrupedCutoutAtlas(
     );
   }
 
-  // Attack Wind-up: coiled hindquarters, torso pulled slightly back, front paws lifted to pounce
+  // Attack Wind-up: coiled hindquarters, torso pulled slightly back, front paws tucked to pounce
   const attackWindup = composeQuadrupedPose({
     torsoDy: bounds.bh * 0.035,
     torsoDx: -bounds.bw * 0.035,
     torsoPitch: -0.14,
-    tailAngle: 0.28,
-    farLegAngle: (leg) => (leg.pivotX >= midX ? -0.24 : 0.18),
-    farLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.045 : 0),
-    nearLegAngle: (leg) => (leg.pivotX >= midX ? -0.28 : 0.20),
-    nearLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.055 : 0)
+    tailAngle: 0.26,
+    headAngle: 0.06,
+    farLegAngle: (leg) => (leg.isFront ? -0.24 : 0.18),
+    farLegLift: (leg) => (leg.isFront ? -bounds.bh * 0.045 : 0),
+    farLegBend: (leg) => (leg.isFront ? 0.34 : -0.16),
+    nearLegAngle: (leg) => (leg.isFront ? -0.28 : 0.20),
+    nearLegLift: (leg) => (leg.isFront ? -bounds.bh * 0.055 : 0),
+    nearLegBend: (leg) => (leg.isFront ? 0.38 : -0.18)
   });
 
-  // Attack Strike: full dynamic pounce forward — front paws reaching far forward, hind legs driving cleanly
+  // Attack Strike: full dynamic pounce forward — jaws/tusks lunging, front paws reaching out
   const attackStrike = composeQuadrupedPose({
     torsoDy: -bounds.bh * 0.032,
     torsoDx: bounds.bw * 0.026,
     torsoPitch: 0.13,
     tailAngle: -0.10,
-    farLegAngle: (leg) => (leg.pivotX >= midX ? -0.40 : 0.30),
-    farLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.048 : -bounds.bh * 0.022),
-    nearLegAngle: (leg) => (leg.pivotX >= midX ? -0.44 : 0.32),
-    nearLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.055 : -bounds.bh * 0.025)
+    headAngle: 0.09,
+    headDx: bounds.bw * 0.015,
+    farLegAngle: (leg) => (leg.isFront ? -0.40 : 0.30),
+    farLegLift: (leg) => (leg.isFront ? -bounds.bh * 0.048 : -bounds.bh * 0.022),
+    farLegBend: (leg) => (leg.isFront ? 0.10 : -0.14),
+    nearLegAngle: (leg) => (leg.isFront ? -0.44 : 0.32),
+    nearLegLift: (leg) => (leg.isFront ? -bounds.bh * 0.055 : -bounds.bh * 0.025),
+    nearLegBend: (leg) => (leg.isFront ? 0.12 : -0.16)
   });
 
-  // Hit Recoil: torso snapped backward, front paws lifted off balance
+  // Attack Follow-Through: cushioned paw landing & spine recovery back into neutral stance
+  const attackFollowThrough = composeQuadrupedPose({
+    torsoDy: bounds.bh * 0.012,
+    torsoDx: bounds.bw * 0.010,
+    torsoPitch: 0.04,
+    tailAngle: -0.05,
+    headAngle: 0.03,
+    farLegAngle: (leg) => (leg.isFront ? -0.14 : 0.10),
+    farLegLift: () => 0,
+    farLegBend: (leg) => (leg.isFront ? 0.14 : -0.08),
+    nearLegAngle: (leg) => (leg.isFront ? -0.16 : 0.12),
+    nearLegLift: () => 0,
+    nearLegBend: (leg) => (leg.isFront ? 0.16 : -0.10)
+  });
+
+  // Hit Recoil: torso & head snapped backward, front paws lifted off balance
   const hitRecoil = composeQuadrupedPose({
     torsoDy: -bounds.bh * 0.018,
     torsoDx: -bounds.bw * 0.045,
     torsoPitch: -0.22,
-    tailAngle: 0.32,
-    farLegAngle: (leg) => (leg.pivotX >= midX ? -0.22 : 0.14),
-    farLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.05 : 0),
-    nearLegAngle: (leg) => (leg.pivotX >= midX ? -0.26 : 0.16),
-    nearLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.06 : 0)
+    tailAngle: 0.30,
+    headAngle: -0.12,
+    farLegAngle: (leg) => (leg.isFront ? -0.22 : 0.14),
+    farLegLift: (leg) => (leg.isFront ? -bounds.bh * 0.05 : 0),
+    farLegBend: (leg) => (leg.isFront ? 0.28 : 0),
+    nearLegAngle: (leg) => (leg.isFront ? -0.26 : 0.16),
+    nearLegLift: (leg) => (leg.isFront ? -bounds.bh * 0.06 : 0),
+    nearLegBend: (leg) => (leg.isFront ? 0.32 : 0)
   });
 
-  return { walkFrames, idleFrames, attackWindup, attackStrike, hitRecoil };
+  return { walkFrames, idleFrames, attackWindup, attackStrike, attackFollowThrough, hitRecoil };
 }
 
 /**
- * Builds a multi-layer cut-out skeletal animation (12 smooth frames) for bipedal humanoids,
- * bosses, bandits, utopiec, and skrzat:
- * - Separates torso/upper body, far leg, and near leg
- * - Legs swing in exact counter-phase (±21°) with foot lift and far-leg depth shading (0.87)
+ * Builds a multi-layer cut-out skeletal animation (12 smooth frames + 4 living idle + 4 combat poses)
+ * for bipedal humanoids, bosses, bandits, utopiec, and skrzat:
+ * - Rigid hip socketOffset so legs never detach from torso during attack lunge or hit recoil
+ * - Independent head/neck layer for walk stabilization, breathing nod, and hit recoil snap
+ * - Smart front weapon/arm protrusion detection (with safe fallback for unarmed/robed civilians)
  */
 function synthesizeBipedCutoutAtlas(
   srcRgba: Uint8ClampedArray,
@@ -580,8 +794,59 @@ function synthesizeBipedCutoutAtlas(
     return vy * hx;
   });
 
-  const torsoLayer = extractMaskedLayer(srcRgba, w, h, (_x, y) => {
-    return 1 - smoothstep(hipY - 2, hipY + overlapPx * 0.9, y);
+  // Independent head/neck band (centered horizontally so tall spears/bows on the side are excluded)
+  const headCutY = bounds.minY + bounds.bh * 0.255;
+  const headMinX = bounds.minX + bounds.bw * 0.25;
+  const headMaxX = bounds.minX + bounds.bw * 0.73;
+  const headMaskWeight = (x: number, y: number): number => {
+    if (y > headCutY + 4 || x < headMinX - 4 || x > headMaxX + 4) return 0;
+    const vy = 1 - smoothstep(headCutY - 4, headCutY + 3, y);
+    const hx =
+      smoothstep(headMinX - 3, headMinX + 4, x) *
+      (1 - smoothstep(headMaxX - 4, headMaxX + 3, x));
+    return vy * hx;
+  };
+  const headLayer = extractMaskedLayer(srcRgba, w, h, headMaskWeight);
+
+  // Smart front weapon/arm detection on the right-protruding side (safe fallback for unarmed civilians)
+  const armCutX = bounds.minX + bounds.bw * 0.66;
+  const armTopY = Math.max(0, bounds.minY - 3);
+  const armBotY = hipY + overlapPx * 0.35;
+  let upperOpaqueCount = 0;
+  let weaponZoneOpaqueCount = 0;
+  let gripYSum = 0;
+  let gripYCount = 0;
+  const gripScanMinX = Math.max(0, Math.floor(armCutX - 2));
+  const gripScanMaxX = Math.min(w - 1, Math.ceil(armCutX + 2));
+  for (let y = Math.max(0, Math.floor(bounds.minY)); y <= Math.min(h - 1, Math.ceil(hipY)); y++) {
+    for (let x = Math.max(0, Math.floor(bounds.minX)); x <= Math.min(w - 1, Math.ceil(bounds.maxX)); x++) {
+      if (srcRgba[(y * w + x) * 4 + 3] > 35) {
+        upperOpaqueCount++;
+        if (x >= armCutX && y >= armTopY && y <= armBotY) {
+          weaponZoneOpaqueCount++;
+        }
+        if (x >= gripScanMinX && x <= gripScanMaxX && y >= bounds.minY + bounds.bh * 0.22 && y <= armBotY) {
+          gripYSum += y;
+          gripYCount++;
+        }
+      }
+    }
+  }
+  const hasWeaponArm = upperOpaqueCount > 0 && weaponZoneOpaqueCount / upperOpaqueCount >= 0.045;
+
+  const weaponArmMaskWeight = (x: number, y: number): number => {
+    if (!hasWeaponArm || x < armCutX - 5 || y < armTopY - 2 || y > armBotY + 4) return 0;
+    const hx = smoothstep(armCutX - 4, armCutX + 5, x);
+    const vy = 1 - smoothstep(armBotY - 5, armBotY + 3, y);
+    return hx * vy * (1 - headMaskWeight(x, y));
+  };
+  const weaponArmLayer = hasWeaponArm ? extractMaskedLayer(srcRgba, w, h, weaponArmMaskWeight) : null;
+
+  const torsoLayer = extractMaskedLayer(srcRgba, w, h, (x, y) => {
+    const legMask = 1 - smoothstep(hipY - 2, hipY + overlapPx * 0.9, y);
+    const headCut = 1 - headMaskWeight(x, y) * 0.92;
+    const armCut = hasWeaponArm ? 1 - weaponArmMaskWeight(x, y) * 0.92 : 1;
+    return legMask * headCut * armCut;
   });
 
   const amp =
@@ -595,11 +860,19 @@ function synthesizeBipedCutoutAtlas(
 
   const torsoPivotX = bounds.minX + bounds.bw * 0.5;
   const torsoPivotY = hipY - bounds.bh * 0.06;
+  const headPivotX = bounds.minX + bounds.bw * 0.49;
+  const headPivotY = headCutY - 1;
+  // Pivot weapon/arm directly at the detected wrist/hilt centroid along armCutX so blades & spears never kink
+  const shoulderPivotX = armCutX;
+  const shoulderPivotY =
+    gripYCount > 0 ? gripYSum / gripYCount : bounds.minY + bounds.bh * 0.40;
 
   const composeBipedPose = (opts: {
     torsoDy: number;
     torsoDx?: number;
     torsoAngle: number;
+    headAngle?: number;
+    weaponArmAngle?: number;
     leftAngle: number;
     leftLift: number;
     rightAngle: number;
@@ -607,7 +880,18 @@ function synthesizeBipedCutoutAtlas(
   }): Uint8ClampedArray => {
     const canvas = new Uint8ClampedArray(w * h * 4);
     const tdx = opts.torsoDx ?? 0;
+    const cosT = Math.cos(opts.torsoAngle);
+    const sinT = Math.sin(opts.torsoAngle);
+    const socketOffset = (px: number, py: number): { dx: number; dy: number } => {
+      const rx = px - torsoPivotX;
+      const ry = py - torsoPivotY;
+      return {
+        dx: tdx + (rx * cosT - ry * sinT - rx),
+        dy: opts.torsoDy + (rx * sinT + ry * cosT - ry)
+      };
+    };
 
+    const leftSock = socketOffset(leftCenterX, hipY);
     blitRotatedLayer(
       canvas,
       leftLegLayer,
@@ -616,8 +900,8 @@ function synthesizeBipedCutoutAtlas(
       leftCenterX,
       hipY,
       opts.leftAngle,
-      tdx * 0.35,
-      opts.torsoDy * 0.5 + opts.leftLift,
+      leftSock.dx,
+      leftSock.dy + opts.leftLift,
       0.87
     );
 
@@ -634,6 +918,21 @@ function synthesizeBipedCutoutAtlas(
       1.0
     );
 
+    const headSock = socketOffset(headPivotX, headPivotY);
+    blitRotatedLayer(
+      canvas,
+      headLayer,
+      w,
+      h,
+      headPivotX,
+      headPivotY,
+      opts.torsoAngle + (opts.headAngle ?? 0),
+      headSock.dx,
+      headSock.dy,
+      1.0
+    );
+
+    const rightSock = socketOffset(rightCenterX, hipY);
     blitRotatedLayer(
       canvas,
       rightLegLayer,
@@ -642,10 +941,26 @@ function synthesizeBipedCutoutAtlas(
       rightCenterX,
       hipY,
       opts.rightAngle,
-      tdx * 0.35,
-      opts.torsoDy * 0.5 + opts.rightLift,
+      rightSock.dx,
+      rightSock.dy + opts.rightLift,
       1.0
     );
+
+    if (weaponArmLayer) {
+      const armSock = socketOffset(shoulderPivotX, shoulderPivotY);
+      blitRotatedLayer(
+        canvas,
+        weaponArmLayer,
+        w,
+        h,
+        shoulderPivotX,
+        shoulderPivotY,
+        opts.torsoAngle + (opts.weaponArmAngle ?? 0),
+        armSock.dx,
+        armSock.dy,
+        1.0
+      );
+    }
 
     return canvas;
   };
@@ -654,10 +969,13 @@ function synthesizeBipedCutoutAtlas(
   for (let f = 1; f < ARTICULATED_FRAME_COUNT; f++) {
     const theta = (f / ARTICULATED_FRAME_COUNT) * Math.PI * 2;
     const s = Math.sin(theta);
+    const torsoAngle = s * 0.045 * amp;
     walkFrames.push(
       composeBipedPose({
         torsoDy: -Math.abs(s) * (bounds.bh * 0.032) * amp,
-        torsoAngle: s * 0.045 * amp,
+        torsoAngle,
+        headAngle: -torsoAngle * 0.48,
+        weaponArmAngle: -s * 0.095 * amp,
         leftAngle: s * 0.36 * amp,
         leftLift: -Math.max(0, -s) * (bounds.bh * 0.045) * amp,
         rightAngle: -s * 0.36 * amp,
@@ -666,7 +984,7 @@ function synthesizeBipedCutoutAtlas(
     );
   }
 
-  // Living idle (4 frames): boots planted cleanly while torso breathes and shifts subtle weight
+  // Living idle (4 frames): boots planted cleanly while torso breathes, head nods subtly, weapon poises
   const idleFrames: Uint8ClampedArray[] = [frame0];
   for (let i = 1; i < IDLE_ALIVE_FRAME_COUNT; i++) {
     const ph = (i / IDLE_ALIVE_FRAME_COUNT) * Math.PI * 2;
@@ -674,7 +992,9 @@ function synthesizeBipedCutoutAtlas(
     idleFrames.push(
       composeBipedPose({
         torsoDy: breath * (bounds.bh * 0.011),
-        torsoAngle: breath * 0.022,
+        torsoAngle: breath * 0.020,
+        headAngle: -breath * 0.024,
+        weaponArmAngle: breath * 0.035,
         leftAngle: 0,
         leftLift: 0,
         rightAngle: 0,
@@ -683,40 +1003,59 @@ function synthesizeBipedCutoutAtlas(
     );
   }
 
-  // Attack Wind-up: torso and weapon coiled back (-12°), wide braced stance
+  // Attack Wind-up: torso and weapon coiled back, wide braced stance
   const attackWindup = composeBipedPose({
     torsoDy: bounds.bh * 0.022,
-    torsoDx: -bounds.bw * 0.03,
-    torsoAngle: -0.21,
+    torsoDx: -bounds.bw * 0.028,
+    torsoAngle: -0.22,
+    headAngle: 0.08,
+    weaponArmAngle: -0.14,
     leftAngle: 0.20,
     leftLift: 0,
     rightAngle: -0.18,
     rightLift: -bounds.bh * 0.02
   });
 
-  // Attack Strike: explosive forward lunge (+16°), deep forward leg drive
+  // Attack Strike: explosive forward lunge (+16° torso + +9° wrist snap), deep forward leg drive
   const attackStrike = composeBipedPose({
-    torsoDy: bounds.bh * 0.032,
-    torsoDx: bounds.bw * 0.055,
-    torsoAngle: 0.28,
-    leftAngle: 0.36,
+    torsoDy: bounds.bh * 0.030,
+    torsoDx: bounds.bw * 0.048,
+    torsoAngle: 0.27,
+    headAngle: -0.07,
+    weaponArmAngle: 0.15,
+    leftAngle: 0.34,
     leftLift: 0,
-    rightAngle: -0.34,
-    rightLift: -bounds.bh * 0.025
+    rightAngle: -0.32,
+    rightLift: -bounds.bh * 0.024
   });
 
-  // Hit Recoil: upper torso snapped backward (-15°), front boot lifted off balance
+  // Attack Follow-Through: decelerated recovery stance bridging strike cleanly back to idle
+  const attackFollowThrough = composeBipedPose({
+    torsoDy: bounds.bh * 0.014,
+    torsoDx: bounds.bw * 0.020,
+    torsoAngle: 0.11,
+    headAngle: -0.03,
+    weaponArmAngle: 0.07,
+    leftAngle: 0.14,
+    leftLift: 0,
+    rightAngle: -0.12,
+    rightLift: 0
+  });
+
+  // Hit Recoil: upper torso & head snapped backward, front boot lifted off balance
   const hitRecoil = composeBipedPose({
     torsoDy: -bounds.bh * 0.012,
-    torsoDx: -bounds.bw * 0.045,
-    torsoAngle: -0.26,
+    torsoDx: -bounds.bw * 0.042,
+    torsoAngle: -0.24,
+    headAngle: -0.10,
+    weaponArmAngle: -0.11,
     leftAngle: 0.16,
     leftLift: 0,
     rightAngle: -0.24,
     rightLift: -bounds.bh * 0.045
   });
 
-  return { walkFrames, idleFrames, attackWindup, attackStrike, hitRecoil };
+  return { walkFrames, idleFrames, attackWindup, attackStrike, attackFollowThrough, hitRecoil };
 }
 
 /**
@@ -767,6 +1106,7 @@ function synthesizeWaveAtlas(
     idleFrames: [walkFrames[0], walkFrames[3], walkFrames[6], walkFrames[9]],
     attackWindup: walkFrames[9],
     attackStrike: walkFrames[3],
+    attackFollowThrough: walkFrames[5],
     hitRecoil: walkFrames[8]
   };
 }
