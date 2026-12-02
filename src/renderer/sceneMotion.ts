@@ -3,6 +3,14 @@ import type { CombatAttackOutcome } from '../rpg/combatSystem';
 
 export type CombatImpactCategory = 'dodge' | 'parry' | 'hit' | 'critical';
 export type PropReactionKind = 'rock' | 'pop';
+export type ActorMotionArchetype =
+  | 'humanoid'
+  | 'quadruped'
+  | 'slither'
+  | 'skitter'
+  | 'shamble'
+  | 'hover'
+  | 'heavy_boss';
 
 export interface PropReactionTransform {
   offsetY: number;
@@ -61,8 +69,26 @@ export interface DodgeGhostOffset {
   ghostAlpha: number;
 }
 
+export interface ActorLocomotionPose {
+  offsetX: number;
+  offsetY: number;
+  scaleX: number;
+  scaleY: number;
+  rotation: number;
+  skewX: number;
+}
+
+export interface StopSettleTransform {
+  offsetY: number;
+  scaleX: number;
+  scaleY: number;
+  skewX: number;
+}
+
 export const DEATH_COLLAPSE_DURATION_SEC = 0.35;
 export const DODGE_ANIM_DURATION_SEC = 0.24;
+export const TURN_PIVOT_DURATION_SEC = 0.12;
+export const STOP_SETTLE_DURATION_SEC = 0.24;
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
@@ -433,34 +459,65 @@ export function isNpcNameCoveredBySpeechMarker(
 }
 
 /**
- * Identifies ethereal hovering actors (marsh wisps, wraiths, spirits) that should
+ * Identifies ethereal hovering actors (marsh wisps, wraiths, spirits, eldritch entities) that should
  * float smoothly and animate continuously even when stationary, without footstep dust.
  */
 export function isHoveringActor(actorId: string, actorName: string): boolean {
   const hay = `${actorId} ${actorName}`.toLowerCase();
-  return /(blednik|błędnik|upior|upiór|widmo|zjawa|duch|wisp)/.test(hay);
+  return /(blednik|błędnik|upior|upiór|zmora|widmo|zjawa|duch|wisp|istot)/.test(hay);
 }
 
 /**
- * Smooth ethereal hover motion for floating spirits/wisps.
+ * Classifies any actor (hero, human NPC, beast, monster, spirit, boss) into a locomotion archetype
+ * so each creature moves, idles, and settles with distinct physical weight and gait.
+ */
+export function resolveActorMotionArchetype(
+  actorId: string,
+  actorName: string,
+  options?: { isBossOrElite?: boolean; title?: string }
+): ActorMotionArchetype {
+  const hay = `${actorId} ${actorName} ${options?.title ?? ''}`.toLowerCase();
+  if (isHoveringActor(actorId, actorName)) return 'hover';
+  if (/(zmija|żmij|zmij|viper|waz|wąż)/.test(hay)) return 'slither';
+  if (/(skrzat|chochlik|biesek)/.test(hay)) return 'skitter';
+  if (/(wilk|wolf|basior|pies|burek|ogar|dzik|odyniec|boar|wataha)/.test(hay)) return 'quadruped';
+  if (/(utopiec|topielec|wodnik|ghul|trup|szkielet)/.test(hay)) return 'shamble';
+  if (
+    options?.isBossOrElite ||
+    /(herszt|wodz|wódz|czempion|olbrzym|golem|komendant)/.test(hay)
+  ) {
+    return 'heavy_boss';
+  }
+  return 'humanoid';
+}
+
+/**
+ * Smooth ethereal hover motion for floating spirits/wisps/eldritch entities,
+ * with subtle gliding wind-trail lean (skewX) into their travel direction.
  */
 export function computeHoverFloatTransform(
   actorId: string,
   elapsedSec: number,
   isMoving: boolean,
-  reducedMotion: boolean
-): WalkStrideTransform {
+  reducedMotion: boolean,
+  moveScreenDirX = 0
+): ActorLocomotionPose {
   if (reducedMotion) {
-    return { offsetY: -3.5, scaleX: 1, scaleY: 1, rotation: 0 };
+    return { offsetX: 0, offsetY: -3.5, scaleX: 1, scaleY: 1, rotation: 0, skewX: 0 };
   }
   const seed = hashStringSeed(actorId);
-  const wave = Math.sin(elapsedSec * (isMoving ? 3.6 : 2.6) + seed);
-  const sway = Math.cos(elapsedSec * 1.9 + seed * 1.3);
+  const isEldritch = /istot/i.test(actorId);
+  const wave = Math.sin(elapsedSec * (isEldritch ? 1.8 : isMoving ? 3.6 : 2.6) + seed);
+  const sway = Math.cos(elapsedSec * (isEldritch ? 1.2 : 1.9) + seed * 1.3);
+  const clampedDirX = Math.max(-1, Math.min(1, moveScreenDirX));
+  const glideSkew = isMoving ? -clampedDirX * (isEldritch ? 0.055 : 0.11) : sway * 0.02;
   return {
-    offsetY: -4.5 + wave * (isMoving ? 2.4 : 3.2),
-    scaleX: 1 + wave * 0.02,
-    scaleY: 1 - wave * 0.02,
-    rotation: sway * (isMoving ? 0.06 : 0.035)
+    offsetX: sway * (isEldritch ? 0.8 : 1.6),
+    offsetY: (isEldritch ? -3.0 : -4.5) + wave * (isEldritch ? 1.5 : isMoving ? 2.4 : 3.2),
+    scaleX: 1 + wave * (isEldritch ? 0.012 : 0.02),
+    scaleY: 1 - wave * (isEldritch ? 0.012 : 0.02),
+    rotation: sway * (isEldritch ? 0.015 : isMoving ? 0.06 : 0.035),
+    skewX: glideSkew
   };
 }
 
@@ -568,5 +625,323 @@ export function computeTelegraphAnticipationPose(
     scaleX: 1.05 + pulse * 0.04,
     scaleY: 0.93 - pulse * 0.03,
     rotation: -0.065 - pulse * 0.025
+  };
+}
+
+/**
+ * Richer 2.5D procedural locomotion pose designed for both single-frame painterly sprites
+ * and multi-frame actors, tailored per creature archetype:
+ * - 'humanoid': athletic bipedal stride with forward lean, footplant compression, hip shift
+ * - 'quadruped': bounding gallop with longitudinal stretch/compress and prowling pitch
+ * - 'slither': grounded sinusoidal S-wave undulation with zero vertical hop
+ * - 'skitter': rapid mischievous hopping bounce with energetic squash-and-stretch
+ * - 'shamble': heavy asymmetric limping gait with hunched shoulder roll
+ * - 'heavy_boss': deliberate, weighty march with deep footplant compression
+ */
+export function computeActorLocomotionPose(
+  animTimer: number,
+  moveScreenDirX: number,
+  locomotionBlend: number,
+  isStealth: boolean,
+  isPainterlySprite: boolean,
+  reducedMotion: boolean,
+  archetype: ActorMotionArchetype = 'humanoid'
+): ActorLocomotionPose {
+  const stealthScaleY = isStealth ? 0.935 : 1.0;
+  const stealthOffsetY = isStealth ? 2.2 : 0;
+  const blend = clamp01(locomotionBlend);
+
+  if (reducedMotion || blend <= 0.001) {
+    return {
+      offsetX: 0,
+      offsetY: stealthOffsetY,
+      scaleX: 1,
+      scaleY: stealthScaleY,
+      rotation: 0,
+      skewX: 0
+    };
+  }
+
+  const painterlyBoost = isPainterlySprite ? 1.18 : 1.0;
+  const clampedDirX = Math.max(-1, Math.min(1, moveScreenDirX));
+
+  if (archetype === 'slither') {
+    // Snakes stay glued to the ground with a continuous S-wave lateral slither + accordion stretch
+    const phase = animTimer * Math.PI * 0.72;
+    const wave = Math.sin(phase);
+    const wave2 = Math.cos(phase * 2);
+    return {
+      offsetX: wave * 3.1 * painterlyBoost * blend,
+      offsetY: 0,
+      scaleX: 1 + wave2 * 0.055 * painterlyBoost * blend,
+      scaleY: 1 - wave2 * 0.025 * blend,
+      rotation: wave * 0.042 * blend,
+      skewX: (-clampedDirX * 0.045 + wave * 0.085 * painterlyBoost) * blend
+    };
+  }
+
+  if (archetype === 'quadruped') {
+    // Wolves, hounds, boars: brisk horizontal bounding gallop (leap stretch -> paw gather compress)
+    const phase = animTimer * Math.PI * 0.62;
+    const rawSin = Math.sin(phase);
+    const absSin = Math.abs(rawSin);
+    const leap = Math.pow(absSin, 0.75);
+    const gather = Math.pow(1 - absSin, 2.6);
+    const gallopStretch = (leap - 0.35) * 0.072 * painterlyBoost - gather * 0.055;
+    return {
+      offsetX: clampedDirX * (leap - 0.5) * 1.9 * blend,
+      offsetY: (-leap * 3.8 * painterlyBoost + gather * 1.2) * blend,
+      scaleX: 1 + gallopStretch * blend,
+      scaleY: 1 - gallopStretch * 0.58 * blend,
+      rotation: (clampedDirX * (leap - 0.45) * 0.05 + rawSin * 0.018) * blend,
+      skewX: (-clampedDirX * (0.075 + leap * 0.045) * painterlyBoost) * blend
+    };
+  }
+
+  if (archetype === 'skitter') {
+    // Skrzat / imp: rapid, springy, mischievous hopping gait
+    const phase = animTimer * Math.PI * 0.68;
+    const rawSin = Math.sin(phase);
+    const absSin = Math.abs(rawSin);
+    const hop = Math.pow(absSin, 0.72);
+    const land = Math.pow(1 - absSin, 2.8);
+    const stretch = (hop - 0.38) * 0.068 * painterlyBoost - land * 0.052;
+    return {
+      offsetX: rawSin * 1.8 * painterlyBoost * blend,
+      offsetY: (-hop * 5.2 * painterlyBoost + land * 1.5) * blend,
+      scaleX: 1 - stretch * 0.75 * blend,
+      scaleY: 1 + stretch * blend,
+      rotation: rawSin * 0.078 * painterlyBoost * blend,
+      skewX: (-clampedDirX * 0.055 + rawSin * 0.038) * blend
+    };
+  }
+
+  if (archetype === 'shamble') {
+    // Utopiec / swamp undead: asymmetric heavy lurching shamble with hunched shoulders
+    const phase = animTimer * Math.PI * 0.42;
+    const rawSin = Math.sin(phase);
+    const absSin = Math.abs(rawSin);
+    const limpBias = 1 + 0.35 * Math.sin(phase * 0.5);
+    const stepLift = Math.pow(absSin, 0.88) * limpBias;
+    const plant = Math.pow(1 - absSin, 2.4);
+    const stretch = (stepLift - 0.45) * 0.036 * painterlyBoost - plant * 0.04;
+    return {
+      offsetX: rawSin * 2.1 * painterlyBoost * blend,
+      offsetY: (-stepLift * 2.4 * painterlyBoost + plant * 1.35) * blend,
+      scaleX: 1 - stretch * 0.65 * blend,
+      scaleY: 1 + stretch * blend,
+      rotation: (rawSin * 0.068 + 0.02 * Math.sin(phase * 0.5)) * painterlyBoost * blend,
+      skewX: (-clampedDirX * 0.088 + rawSin * 0.035) * blend
+    };
+  }
+
+  if (archetype === 'heavy_boss') {
+    // Heavy bosses & elites: deliberate, imposing march with deep weighty footplants
+    const phase = animTimer * Math.PI * 0.4;
+    const rawSin = Math.sin(phase);
+    const absSin = Math.abs(rawSin);
+    const stepLift = Math.pow(absSin, 0.9);
+    const plant = Math.pow(1 - absSin, 2.5);
+    const stretch = (stepLift - 0.45) * 0.034 * painterlyBoost - plant * 0.048;
+    return {
+      offsetX: rawSin * 1.2 * blend,
+      offsetY: (-stepLift * 2.3 * painterlyBoost + plant * 1.65) * blend,
+      scaleX: 1 - stretch * 0.72 * blend,
+      scaleY: 1 + stretch * blend,
+      rotation: rawSin * 0.032 * painterlyBoost * blend,
+      skewX: (-clampedDirX * 0.056 + rawSin * 0.02) * blend
+    };
+  }
+
+  // Default 'humanoid' bipedal stride: two footsteps per 4-beat cycle
+  const phase = animTimer * Math.PI * 0.5;
+  const rawSin = Math.sin(phase);
+  const absSin = Math.abs(rawSin);
+  // Slightly fuller apex curve + crisp footstrike compression near 0
+  const stepLift = Math.pow(absSin, 0.82);
+  const plantCompression = Math.pow(1 - absSin, 3.0);
+
+  const liftAmp = (isStealth ? 1.6 : 3.4) * painterlyBoost;
+  const stretchAmp = (isStealth ? 0.024 : 0.048) * painterlyBoost;
+  const swayAmp = (isStealth ? 0.02 : 0.042) * painterlyBoost;
+  const hipShiftAmp = (isStealth ? 0.65 : 1.45) * painterlyBoost;
+
+  const stretch = (stepLift - 0.42) * stretchAmp - plantCompression * (isStealth ? 0.016 : 0.032);
+
+  // Negative PixiJS skewX leans the upper body (above feet anchor) to the right (+X)
+  const forwardLeanAmp = isStealth ? 0.078 : isPainterlySprite ? 0.068 : 0.048;
+  const strideTorsoShear = rawSin * (isStealth ? 0.014 : 0.026) * painterlyBoost;
+  const skewX = (-clampedDirX * forwardLeanAmp + strideTorsoShear) * blend;
+
+  return {
+    offsetX: rawSin * hipShiftAmp * blend,
+    offsetY: stealthOffsetY + (-stepLift * liftAmp + plantCompression * 0.9) * blend,
+    scaleX: 1 + (-stretch * 0.68) * blend,
+    scaleY: stealthScaleY * (1 + stretch * blend),
+    rotation: rawSin * swayAmp * blend,
+    skewX
+  };
+}
+
+/**
+ * Brief momentum follow-through & landing settle when an actor comes to a halt
+ * after walking, scaled to the creature's physical archetype.
+ */
+export function computeStopSettleTransform(
+  elapsedSinceStopSec: number,
+  lastMoveScreenDirX: number,
+  reducedMotion: boolean,
+  archetype: ActorMotionArchetype = 'humanoid'
+): StopSettleTransform {
+  if (
+    reducedMotion ||
+    elapsedSinceStopSec <= 0 ||
+    elapsedSinceStopSec >= STOP_SETTLE_DURATION_SEC
+  ) {
+    return { offsetY: 0, scaleX: 1, scaleY: 1, skewX: 0 };
+  }
+
+  const p = clamp01(elapsedSinceStopSec / STOP_SETTLE_DURATION_SEC);
+  const clampedDirX = Math.max(-1, Math.min(1, lastMoveScreenDirX));
+  // Damped spring pulse: quick knee-plant squash & forward momentum that settles cleanly to 0
+  const env = Math.sin(p * Math.PI) * Math.pow(1 - p, 1.35);
+  const rebound = Math.sin(p * Math.PI * 2) * Math.pow(1 - p, 1.8);
+
+  if (archetype === 'slither') {
+    return {
+      offsetY: 0,
+      scaleX: 1 + env * 0.035,
+      scaleY: 1,
+      skewX: -clampedDirX * (env * 0.055 - rebound * 0.025)
+    };
+  }
+
+  const weightMult =
+    archetype === 'heavy_boss' || archetype === 'shamble'
+      ? 1.38
+      : archetype === 'quadruped'
+        ? 1.15
+        : archetype === 'skitter'
+          ? 1.25
+          : 1.0;
+
+  const inertiaMult = archetype === 'quadruped' ? 1.25 : weightMult;
+
+  return {
+    offsetY: env * 1.9 * weightMult,
+    scaleX: 1 + env * 0.042 * weightMult,
+    scaleY: 1 - env * 0.052 * weightMult,
+    skewX: -clampedDirX * (env * 0.065 - rebound * 0.018) * inertiaMult
+  };
+}
+
+/**
+ * Fast horizontal pivot-squeeze multiplier when an actor flips facing left/right or front/back,
+ * turning an instant mirror snap into a crisp physical shoulder turn.
+ */
+export function computeTurnPivotScaleX(
+  elapsedSinceTurnSec: number,
+  reducedMotion: boolean
+): number {
+  if (
+    reducedMotion ||
+    elapsedSinceTurnSec < 0 ||
+    elapsedSinceTurnSec >= TURN_PIVOT_DURATION_SEC
+  ) {
+    return 1.0;
+  }
+
+  const p = clamp01(elapsedSinceTurnSec / TURN_PIVOT_DURATION_SEC);
+  // Ease-out from 0.64 -> slight 1.035 settle overshoot -> 1.0
+  if (p < 0.72) {
+    const t = p / 0.72;
+    const eased = 1 - Math.pow(1 - t, 3);
+    return 0.64 + (1.035 - 0.64) * eased;
+  }
+  const t = (p - 0.72) / 0.28;
+  return 1.035 - 0.035 * (t * t * (3 - 2 * t));
+}
+
+/**
+ * Subtle organic torso weight-shift sway (skewX + micro-rotation) while standing idle
+ * so painted characters, beasts, and bosses breathe and shift stance naturally.
+ */
+export function computeIdleSecondarySway(
+  actorId: string,
+  elapsedSec: number,
+  inCombat: boolean,
+  isStealth: boolean,
+  facingSign: number,
+  reducedMotion: boolean,
+  archetype: ActorMotionArchetype = 'humanoid'
+): { skewX: number; rotation: number } {
+  if (reducedMotion) {
+    return { skewX: 0, rotation: 0 };
+  }
+  const seed = hashStringSeed(actorId);
+  const dir = facingSign < 0 ? -1 : 1;
+
+  if (archetype === 'slither') {
+    const coil = Math.sin(elapsedSec * (inCombat ? 3.2 : 2.1) + seed);
+    return {
+      skewX: coil * (inCombat ? 0.062 : 0.042),
+      rotation: coil * 0.022
+    };
+  }
+
+  if (archetype === 'quadruped') {
+    const pant = Math.sin(elapsedSec * (inCombat ? 5.6 : 3.5) + seed);
+    return {
+      skewX: -dir * (inCombat ? 0.048 : 0.024) + pant * 0.016,
+      rotation: pant * 0.01
+    };
+  }
+
+  if (archetype === 'skitter') {
+    const twitch = Math.sin(elapsedSec * 5.8 + seed) * Math.pow(Math.max(0, Math.sin(elapsedSec * 1.4 + seed)), 3);
+    return {
+      skewX: twitch * 0.055,
+      rotation: twitch * 0.038
+    };
+  }
+
+  if (archetype === 'shamble') {
+    const slouch = Math.sin(elapsedSec * 1.65 + seed);
+    return {
+      skewX: -dir * 0.042 + slouch * 0.026,
+      rotation: slouch * 0.022
+    };
+  }
+
+  if (archetype === 'heavy_boss') {
+    const heave = Math.sin(elapsedSec * (inCombat ? 2.8 : 1.55) + seed);
+    return {
+      skewX: -dir * (inCombat ? 0.038 : 0.015) + heave * 0.014,
+      rotation: heave * 0.008
+    };
+  }
+
+  if (inCombat) {
+    const readyWave = Math.sin(elapsedSec * 4.4 + seed);
+    return {
+      skewX: -dir * 0.032 + readyWave * 0.018,
+      rotation: readyWave * 0.012
+    };
+  }
+
+  if (isStealth) {
+    const creepWave = Math.sin(elapsedSec * 2.0 + seed);
+    return {
+      skewX: -dir * 0.052 + creepWave * 0.01,
+      rotation: creepWave * 0.008
+    };
+  }
+
+  // Calm exploration: slow, subtle weight transfer between feet
+  const shiftWave = Math.sin(elapsedSec * 1.15 + seed * 1.7);
+  const microBreath = Math.sin(elapsedSec * 2.2 + seed);
+  return {
+    skewX: shiftWave * 0.016 + microBreath * 0.005,
+    rotation: shiftWave * 0.007
   };
 }

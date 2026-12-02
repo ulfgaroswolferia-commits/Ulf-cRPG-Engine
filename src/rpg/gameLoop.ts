@@ -86,6 +86,11 @@ export interface ActorEntity {
   animFrame: number;
   animTimer: number;
   path: PathStepNode[];
+  /** Smooth 0..1 locomotion speed envelope for natural acceleration and arrival deceleration. */
+  moveMomentum?: number;
+  /** Normalized world-space movement vector for fluid forward lean & turn pivot rendering. */
+  moveDirX?: number;
+  moveDirY?: number;
   speechBubbleText?: string | null;
   speechBubbleTimer?: number;
   dialogueId?: string;
@@ -3175,7 +3180,14 @@ export class CrpgGameState {
     }
 
     if (this.currentEnemyTurnPhase === 'move') {
-      this.updateActorMovement(enemy, dtSeconds, this.enemyCombatMoveSpeed, false);
+      const hay = `${enemy.id} ${enemy.recipe.name} ${enemy.recipe.title ?? ''}`.toLowerCase();
+      const speedMult = /(wilk|wolf|basior|pies|ogar|dzik|odyniec|boar|skrzat|chochlik)/.test(hay)
+        ? 1.14
+        : enemy.combat?.difficulty === 'very_hard' ||
+            /(utopiec|topielec|herszt|wodz|wódz|olbrzym|golem)/.test(hay)
+          ? 0.86
+          : 1.0;
+      this.updateActorMovement(enemy, dtSeconds, this.enemyCombatMoveSpeed * speedMult, false);
       if (!enemy.isMoving) {
         this.currentEnemyTurnPhase = 'pause_before_attack';
         this.enemyTurnPhaseTimer = Math.max(0.08, 0.35 * this.enemyCombatPauseScale);
@@ -4603,7 +4615,8 @@ export class CrpgGameState {
       }
     }
 
-    this.updateActorMovement(this.player, dtSeconds, 4.2, true);
+    const playerMoveSpeed = this.isStealthActive ? 4.2 * 0.78 : 4.2;
+    this.updateActorMovement(this.player, dtSeconds, playerMoveSpeed, true);
 
     if (this.combatState.active) {
       if (this.isSequentialEnemyTurnActive) {
@@ -4723,81 +4736,118 @@ export class CrpgGameState {
     if (!actor.isMoving || actor.path.length === 0) {
       actor.isMoving = false;
       actor.animFrame = 0;
+      if (actor.moveMomentum && actor.moveMomentum > 0) {
+        actor.moveMomentum = Math.max(0, actor.moveMomentum - dt * 7.5);
+      }
       return;
     }
 
-    const nextNode = actor.path[0];
-    const targetX = nextNode.x + 0.5;
-    const targetY = nextNode.y + 0.5;
-    const targetZ = nextNode.z;
+    // Smooth acceleration ramp-up on start (snappy 0.58 -> 1.0 over ~0.12s)
+    // and gentle arrival deceleration on the final half-tile for grounded foot-planting.
+    const prevMomentum = actor.moveMomentum ?? 0.58;
+    const rampUp = Math.min(1, Math.max(0.58, prevMomentum + dt * 3.6));
+    let arrivalFactor = 1.0;
+    if (actor.path.length === 1) {
+      const lastNode = actor.path[0];
+      const remDist = Math.hypot(lastNode.x + 0.5 - actor.x, lastNode.y + 0.5 - actor.y);
+      if (remDist < 0.42) {
+        const t = Math.max(0, Math.min(1, remDist / 0.42));
+        arrivalFactor = 0.62 + 0.38 * (t * (2 - t));
+      }
+    }
+    const effectiveMomentum = rampUp * arrivalFactor;
+    actor.moveMomentum = rampUp;
 
-    const dx = targetX - actor.x;
-    const dy = targetY - actor.y;
-    const dist = Math.hypot(dx, dy);
-
-    actor.direction = nextNode.direction;
-    // Symmetric 4-beat walk cycle (left stride -> passing -> right stride -> passing)
-    actor.animTimer += dt * speedTilesPerSec * 2.35;
+    const effectiveSpeed = speedTilesPerSec * effectiveMomentum;
+    // Symmetric 4-beat walk cycle coupled to actual ground speed so feet never skate
+    actor.animTimer += dt * effectiveSpeed * 2.35;
     const walkBeat = Math.floor(actor.animTimer) % 4;
     actor.animFrame = walkBeat === 0 ? 1 : walkBeat === 1 ? 0 : walkBeat === 2 ? 3 : 2;
 
-    const step = speedTilesPerSec * dt;
-    if (dist <= step) {
-      actor.x = targetX;
-      actor.y = targetY;
-      actor.z = targetZ;
-      actor.tileX = nextNode.x;
-      actor.tileY = nextNode.y;
-      actor.path.shift();
-      if (isPlayer) {
-        this.recomputeFov();
-        // If player stepped right up to the southern exit gate on the forest clearing path
-        if (
-          this.map.id === 'forest_clearing' &&
-          actor.tileY >= 28 &&
-          actor.tileX >= 14 &&
-          actor.tileX <= 17
-        ) {
-          actor.path = [];
-          actor.isMoving = false;
-          actor.animFrame = 0;
-          actor.pendingInteractionPropId = null;
-          this.sayPlayerBark('Jeszcze nie czas iść dalej...', 5.0);
-          return;
-        }
+    let remainingStep = effectiveSpeed * dt;
+    let safetyHops = 0;
+
+    while (remainingStep > 1e-5 && actor.path.length > 0 && safetyHops < 6) {
+      safetyHops++;
+      const nextNode = actor.path[0];
+      const targetX = nextNode.x + 0.5;
+      const targetY = nextNode.y + 0.5;
+      const targetZ = nextNode.z;
+
+      const dx = targetX - actor.x;
+      const dy = targetY - actor.y;
+      const dist = Math.hypot(dx, dy);
+
+      actor.direction = nextNode.direction;
+      if (dist > 1e-4) {
+        actor.moveDirX = dx / dist;
+        actor.moveDirY = dy / dist;
       }
 
-      if (actor.path.length === 0) {
-        actor.isMoving = false;
-        actor.animFrame = 0;
+      if (dist <= remainingStep) {
+        actor.x = targetX;
+        actor.y = targetY;
+        actor.z = targetZ;
+        actor.tileX = nextNode.x;
+        actor.tileY = nextNode.y;
+        actor.path.shift();
+        remainingStep -= dist;
+
         if (isPlayer) {
-          if (actor.pendingInteractionPropId) {
-            const propId = actor.pendingInteractionPropId;
+          this.recomputeFov();
+          // If player stepped right up to the southern exit gate on the forest clearing path
+          if (
+            this.map.id === 'forest_clearing' &&
+            actor.tileY >= 28 &&
+            actor.tileX >= 14 &&
+            actor.tileX <= 17
+          ) {
+            actor.path = [];
+            actor.isMoving = false;
+            actor.animFrame = 0;
+            actor.moveMomentum = 0;
             actor.pendingInteractionPropId = null;
-            this.togglePropInteraction(propId);
-          }
-          if (actor.pendingDialogueActorId) {
-            const npcId = actor.pendingDialogueActorId;
-            actor.pendingDialogueActorId = null;
-            this.startDialogueWithNpc(npcId);
-          }
-          if (actor.pendingAttackTargetId) {
-            const enemyId = actor.pendingAttackTargetId;
-            actor.pendingAttackTargetId = null;
-            this.startCombatWithEnemy(enemyId);
-            this.performPlayerCombatAttack(enemyId, this.combatState.selectedAttackMode);
-          }
-          if (actor.pendingLootCorpseId) {
-            const corpseId = actor.pendingLootCorpseId;
-            actor.pendingLootCorpseId = null;
-            this.commandLootCorpse(corpseId);
+            this.sayPlayerBark('Jeszcze nie czas iść dalej...', 5.0);
+            return;
           }
         }
+
+        if (actor.path.length === 0) {
+          actor.isMoving = false;
+          actor.animFrame = 0;
+          actor.moveMomentum = 0;
+          if (isPlayer) {
+            if (actor.pendingInteractionPropId) {
+              const propId = actor.pendingInteractionPropId;
+              actor.pendingInteractionPropId = null;
+              this.togglePropInteraction(propId);
+            }
+            if (actor.pendingDialogueActorId) {
+              const npcId = actor.pendingDialogueActorId;
+              actor.pendingDialogueActorId = null;
+              this.startDialogueWithNpc(npcId);
+            }
+            if (actor.pendingAttackTargetId) {
+              const enemyId = actor.pendingAttackTargetId;
+              actor.pendingAttackTargetId = null;
+              this.startCombatWithEnemy(enemyId);
+              this.performPlayerCombatAttack(enemyId, this.combatState.selectedAttackMode);
+            }
+            if (actor.pendingLootCorpseId) {
+              const corpseId = actor.pendingLootCorpseId;
+              actor.pendingLootCorpseId = null;
+              this.commandLootCorpse(corpseId);
+            }
+          }
+          return;
+        }
+      } else {
+        const frac = remainingStep / dist;
+        actor.x += dx * frac;
+        actor.y += dy * frac;
+        actor.z += (targetZ - actor.z) * Math.min(1, frac * 1.35);
+        remainingStep = 0;
       }
-    } else {
-      actor.x += (dx / dist) * step;
-      actor.y += (dy / dist) * step;
-      actor.z += (targetZ - actor.z) * Math.min(1, step * 4);
     }
   }
 }

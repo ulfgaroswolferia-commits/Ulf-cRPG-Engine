@@ -103,6 +103,7 @@ import {
 } from './deferredPipeline';
 import {
   classifyCombatImpact,
+  computeActorLocomotionPose,
   computeArcanePulseScale,
   computeAttackLungeTransform,
   computeDeathCollapsePose,
@@ -112,15 +113,19 @@ import {
   computeHitRecoilTransform,
   computeHoverFloatTransform,
   computeIdleBreathingTransform,
+  computeIdleSecondarySway,
   computePropReactionTransform,
+  computeStopSettleTransform,
   computeTelegraphAnticipationPose,
-  computeWalkStrideTransform,
+  computeTurnPivotScaleX,
   computeWindSwaySkew,
   DEATH_COLLAPSE_DURATION_SEC,
   DODGE_ANIM_DURATION_SEC,
-  isHoveringActor,
   isNpcNameCoveredBySpeechMarker,
+  resolveActorMotionArchetype,
   resolveNonOverlappingLabelPosition,
+  STOP_SETTLE_DURATION_SEC,
+  TURN_PIVOT_DURATION_SEC,
   type LabelRect,
   type PropReactionKind
 } from './sceneMotion';
@@ -1125,6 +1130,19 @@ export class IsoSceneView {
     { life: number; maxLife: number; color: number }
   >();
   private readonly footstepDustCooldowns = new Map<string, number>();
+  private readonly actorVisualMotion = new Map<
+    string,
+    {
+      locomotionBlend: number;
+      wasMoving: boolean;
+      movingDurationSec: number;
+      stopSettleElapsedSec: number;
+      lastMoveScreenDirX: number;
+      lastOrientationKey: string;
+      turnPivotElapsedSec: number;
+      lastStepHalfCycle: number;
+    }
+  >();
   private readonly propReactions = new Map<
     string,
     { kind: PropReactionKind; life: number; maxLife: number }
@@ -2646,6 +2664,7 @@ export class IsoSceneView {
     this.shockwaves.length = 0;
     this.hitFlashTimers.clear();
     this.footstepDustCooldowns.clear();
+    this.actorVisualMotion.clear();
     this.propReactions.clear();
     this.propOcclusionAlpha.clear();
     this.combatFocusActorId = null;
@@ -3893,21 +3912,121 @@ export class IsoSceneView {
       }
     }
 
-    // Footstep dust puffs beneath running hero & NPCs
-    if (!this.reducedMotion) {
+    // Per-actor smooth locomotion state (walk/idle blend, turn pivot, stop settle, footplant-synced dust)
+    {
       const movingActors = [this.game.player, ...this.game.npcs];
+      const { width: mapW, height: mapH } = this.game.map;
+      const dirLerp = 1 - Math.exp(-14 * dt);
+
       for (const actor of movingActors) {
-        const prevCd = this.footstepDustCooldowns.get(actor.id) ?? 0;
-        if (actor.isMoving && (!actor.combat || actor.combat.isAlive)) {
-          const nextCd = prevCd - dt;
-          if (nextCd <= 0) {
-            this.spawnFootstepDust(actor.x, actor.y, actor.z, 2);
-            this.footstepDustCooldowns.set(actor.id, 0.24);
+        const isAlive = !actor.combat || actor.combat.isAlive;
+        const isMoving = isAlive && Boolean(actor.isMoving && actor.path && actor.path.length > 0);
+        const isPlayerActor = actor.id === this.game.player.id;
+        const isStealth = isPlayerActor && this.game.isStealthActive;
+        const archetype = resolveActorMotionArchetype(actor.id, actor.recipe.name, {
+          isBossOrElite: actor.combat?.difficulty === 'very_hard',
+          title: actor.recipe.title
+        });
+        const isSilentGround = archetype === 'hover' || archetype === 'slither';
+        const rotDir = rotateDirection8(actor.direction, this.rotation);
+        const orient = resolveActorSpriteOrientation(rotDir, 'right');
+        const orientKey = `${orient.view}|${orient.mirrorX ? 1 : 0}`;
+        const defaultFacingX = orient.mirrorX ? -0.65 : 0.65;
+
+        let motion = this.actorVisualMotion.get(actor.id);
+        if (!motion) {
+          motion = {
+            locomotionBlend: isMoving ? 1 : 0,
+            wasMoving: isMoving,
+            movingDurationSec: 0,
+            stopSettleElapsedSec: STOP_SETTLE_DURATION_SEC,
+            lastMoveScreenDirX: defaultFacingX,
+            lastOrientationKey: orientKey,
+            turnPivotElapsedSec: TURN_PIVOT_DURATION_SEC,
+            lastStepHalfCycle: Math.floor(actor.animTimer * 0.5)
+          };
+          this.actorVisualMotion.set(actor.id, motion);
+        }
+
+        if (isMoving) {
+          motion.locomotionBlend = Math.min(1, motion.locomotionBlend + dt * 9.5);
+          motion.movingDurationSec += dt;
+          motion.stopSettleElapsedSec = STOP_SETTLE_DURATION_SEC;
+
+          if (actor.moveDirX || actor.moveDirY) {
+            const p0 = toRotatedContinuous(actor.x, actor.y, mapW, mapH, this.rotation);
+            const p1 = toRotatedContinuous(
+              actor.x + (actor.moveDirX ?? 0),
+              actor.y + (actor.moveDirY ?? 0),
+              mapW,
+              mapH,
+              this.rotation
+            );
+            const s0 = gridToScreen(p0.rx, p0.ry, actor.z);
+            const s1 = gridToScreen(p1.rx, p1.ry, actor.z);
+            const sdx = s1.x - s0.x;
+            const sdy = s1.y - s0.y;
+            const slen = Math.hypot(sdx, sdy);
+            const targetScreenDirX = slen > 0.01 ? sdx / slen : defaultFacingX;
+            motion.lastMoveScreenDirX += (targetScreenDirX - motion.lastMoveScreenDirX) * dirLerp;
           } else {
-            this.footstepDustCooldowns.set(actor.id, nextCd);
+            motion.lastMoveScreenDirX += (defaultFacingX - motion.lastMoveScreenDirX) * dirLerp;
           }
-        } else if (prevCd > 0) {
-          this.footstepDustCooldowns.set(actor.id, Math.max(0, prevCd - dt));
+
+          // Footplant-synced dust puffs on each stride step (skipped for hovering spirits & slithering snakes)
+          const stepHalfCycle = Math.floor(actor.animTimer * 0.5);
+          if (stepHalfCycle !== motion.lastStepHalfCycle) {
+            motion.lastStepHalfCycle = stepHalfCycle;
+            if (!this.reducedMotion && !isSilentGround && !isStealth) {
+              const dustCount =
+                archetype === 'heavy_boss'
+                  ? 3
+                  : isPlayerActor || archetype === 'quadruped'
+                    ? 2
+                    : 1;
+              this.spawnFootstepDust(actor.x, actor.y, actor.z, dustCount);
+            }
+          }
+        } else {
+          motion.locomotionBlend = Math.max(0, motion.locomotionBlend - dt * 10.5);
+          if (motion.wasMoving) {
+            if (motion.movingDurationSec > 0.08 && isAlive && archetype !== 'hover') {
+              motion.stopSettleElapsedSec = 0.001;
+              if (
+                !this.reducedMotion &&
+                !isSilentGround &&
+                !isStealth &&
+                (isPlayerActor || archetype === 'heavy_boss' || archetype === 'quadruped')
+              ) {
+                this.spawnFootstepDust(
+                  actor.x,
+                  actor.y,
+                  actor.z,
+                  archetype === 'heavy_boss' ? 3 : 2
+                );
+              }
+            }
+            motion.movingDurationSec = 0;
+          } else if (motion.stopSettleElapsedSec < STOP_SETTLE_DURATION_SEC) {
+            motion.stopSettleElapsedSec = Math.min(
+              STOP_SETTLE_DURATION_SEC,
+              motion.stopSettleElapsedSec + dt
+            );
+          }
+          motion.lastStepHalfCycle = Math.floor(actor.animTimer * 0.5);
+        }
+
+        motion.wasMoving = isMoving;
+
+        if (motion.turnPivotElapsedSec < TURN_PIVOT_DURATION_SEC) {
+          motion.turnPivotElapsedSec = Math.min(
+            TURN_PIVOT_DURATION_SEC,
+            motion.turnPivotElapsedSec + dt
+          );
+        }
+        if (isAlive && motion.lastOrientationKey !== orientKey) {
+          motion.turnPivotElapsedSec = 0;
+          motion.lastOrientationKey = orientKey;
         }
       }
     }
@@ -3960,7 +4079,19 @@ export class IsoSceneView {
         const moved = Math.hypot(actor.x - prev.x, actor.y - prev.y);
         prev.x = actor.x;
         prev.y = actor.y;
-        if (!this.reducedMotion && moved > 0.002 && moved < 2.5 && !isHoveringActor(actor.id, actor.recipe.name)) {
+        const moveArchetype = resolveActorMotionArchetype(actor.id, actor.recipe.name, {
+          isBossOrElite: actor.combat?.difficulty === 'very_hard',
+          title: actor.recipe.title
+        });
+        const isStealthPlayer = actor.id === this.game.player.id && this.game.isStealthActive;
+        if (
+          !this.reducedMotion &&
+          !isStealthPlayer &&
+          moved > 0.002 &&
+          moved < 2.5 &&
+          moveArchetype !== 'hover' &&
+          moveArchetype !== 'slither'
+        ) {
           prev.distAccum += moved;
           if (prev.distAccum >= 0.65 && this.particles.length < 130) {
             prev.distAccum = 0;
@@ -5805,18 +5936,34 @@ export class IsoSceneView {
         zMin: actor.z,
         zMax: isDead ? actor.z + 0.25 : actor.z + 1.9,
         render: (orderIndex, totalCount) => {
+          const rotDir = rotateDirection8(actor.direction, this.rotation);
+          const customActor = this.getCustomActorTexturePair(actor, rotDir);
+          const isPainterly = Boolean(customActor);
+          const facingSign = customActor
+            ? customActor.mirrorX
+              ? -1
+              : 1
+            : rotDir >= 5 && rotDir <= 7
+              ? -1
+              : 1;
+
           let actorScrX = scr.x;
           let actorScrY = scr.y;
           let groundScrX = scr.x;
           let groundScrY = scr.y;
           let actorRotation = 0;
+          let actorSkewX = 0;
           let actorScaleX = 1.0;
           let actorScaleY = 1.0;
           let bloodPoolScale = 1.0;
           let dodgeGhostAlpha = 0;
           const baseScrX = scr.x;
           const baseScrY = scr.y;
-          const isHovering = isHoveringActor(actor.id, actor.recipe.name);
+          const archetype = resolveActorMotionArchetype(actor.id, actor.recipe.name, {
+            isBossOrElite: actor.combat?.difficulty === 'very_hard',
+            title: actor.recipe.title
+          });
+          const isHovering = archetype === 'hover';
           const telegraphedIntent =
             !isDead && this.game.combatState.active && !isPlayer && actor.combat?.isHostile
               ? (this.getTelegraphedIntent?.(actor.id) ?? null)
@@ -5835,39 +5982,86 @@ export class IsoSceneView {
           } else {
             const isMoving = Boolean(actor.isMoving && actor.path && actor.path.length > 0);
             const isStealth = actor.id === this.game.player.id && this.game.isStealthActive;
+            const motion = this.actorVisualMotion.get(actor.id);
+
             if (isHovering) {
               const hover = computeHoverFloatTransform(
                 actor.id,
                 this.elapsedSeconds,
                 isMoving,
-                this.reducedMotion
+                this.reducedMotion,
+                motion?.lastMoveScreenDirX ?? facingSign * 0.55
               );
+              actorScrX += hover.offsetX;
               actorScrY += hover.offsetY;
               actorScaleX = hover.scaleX;
               actorScaleY = hover.scaleY;
               actorRotation = hover.rotation;
-            } else if (isMoving) {
-              const stride = computeWalkStrideTransform(
-                actor.animTimer,
-                isStealth,
-                this.reducedMotion
-              );
-              actorScrY += stride.offsetY;
-              actorScaleX = stride.scaleX;
-              actorScaleY = stride.scaleY;
-              actorRotation = stride.rotation;
+              actorSkewX = hover.skewX;
             } else {
-              const breath = computeIdleBreathingTransform(
+              const blend = motion ? motion.locomotionBlend : isMoving ? 1 : 0;
+              const idleW = 1 - blend;
+              const breathElapsed =
+                archetype === 'quadruped'
+                  ? this.elapsedSeconds * 1.45
+                  : archetype === 'heavy_boss'
+                    ? this.elapsedSeconds * 0.72
+                    : this.elapsedSeconds;
+              const breath =
+                archetype === 'slither'
+                  ? { offsetY: 0, scaleX: 1, scaleY: 1 }
+                  : computeIdleBreathingTransform(
+                      actor.id,
+                      breathElapsed,
+                      this.game.combatState.active,
+                      false,
+                      isStealth,
+                      this.reducedMotion
+                    );
+              const idleSway = computeIdleSecondarySway(
                 actor.id,
                 this.elapsedSeconds,
                 this.game.combatState.active,
-                false,
                 isStealth,
-                this.reducedMotion
+                facingSign,
+                this.reducedMotion,
+                archetype
               );
-              actorScrY += breath.offsetY;
-              actorScaleX = breath.scaleX;
-              actorScaleY = breath.scaleY;
+              const loco = computeActorLocomotionPose(
+                actor.animTimer,
+                motion?.lastMoveScreenDirX ?? facingSign * 0.55,
+                blend,
+                isStealth,
+                isPainterly,
+                this.reducedMotion,
+                archetype
+              );
+
+              actorScrX += loco.offsetX;
+              actorScrY += breath.offsetY * idleW + loco.offsetY * blend;
+              actorScaleX = (1 + (breath.scaleX - 1) * idleW) * loco.scaleX;
+              actorScaleY = breath.scaleY * idleW + loco.scaleY * blend;
+              actorRotation = idleSway.rotation * idleW + loco.rotation;
+              actorSkewX = idleSway.skewX * idleW + loco.skewX;
+
+              // Landing & inertia settle when stopping after a walk
+              if (motion && motion.stopSettleElapsedSec < STOP_SETTLE_DURATION_SEC) {
+                const settle = computeStopSettleTransform(
+                  motion.stopSettleElapsedSec,
+                  motion.lastMoveScreenDirX,
+                  this.reducedMotion,
+                  archetype
+                );
+                actorScrY += settle.offsetY;
+                actorScaleX *= settle.scaleX;
+                actorScaleY *= settle.scaleY;
+                actorSkewX += settle.skewX;
+              }
+            }
+
+            // Crisp physical shoulder turn-pivot squeeze when flipping facing or front/back view
+            if (motion && motion.turnPivotElapsedSec < TURN_PIVOT_DURATION_SEC) {
+              actorScaleX *= computeTurnPivotScaleX(motion.turnPivotElapsedSec, this.reducedMotion);
             }
 
             // Braced guard stance when actor is actively defending (Garda)
@@ -5953,6 +6147,7 @@ export class IsoSceneView {
               actorScaleX *= lunge.scaleX;
               actorScaleY *= lunge.scaleY;
               actorRotation = (dx >= 0 ? 1 : -1) * lunge.leanRad;
+              actorSkewX += (dx >= 0 ? -1 : 1) * lunge.leanRad * 0.65;
             }
 
             // Crisp Hit Recoil animation (instant knockback impulse + cushioned recovery)
@@ -5977,6 +6172,7 @@ export class IsoSceneView {
               actorScaleX *= recoil.scaleX;
               actorScaleY *= recoil.scaleY;
               actorRotation = (rx >= 0 ? 1 : -1) * recoil.leanRad;
+              actorSkewX += (rx >= 0 ? -1 : 1) * recoil.leanRad * 0.55;
             }
           }
 
@@ -6122,8 +6318,6 @@ export class IsoSceneView {
             }
           }
 
-          const rotDir = rotateDirection8(actor.direction, this.rotation);
-          const customActor = this.getCustomActorTexturePair(actor, rotDir);
           let tex: Texture;
           let texScale: number;
           let spriteAnchorX = 0.5;
@@ -6155,6 +6349,7 @@ export class IsoSceneView {
             ghostSp.position.set(baseScrX, baseScrY);
             ghostSp.scale.set(actorScaleX * texScale * customMirrorSign, actorScaleY * texScale);
             ghostSp.rotation = actorRotation;
+            ghostSp.skew.x = actorSkewX;
             ghostSp.alpha = dodgeGhostAlpha;
             ghostSp.tint = 0xcbd5e1;
             this.sortedObjectLayer.addChild(ghostSp);
@@ -6165,6 +6360,7 @@ export class IsoSceneView {
           sp.position.set(actorScrX, actorScrY);
           sp.scale.set(actorScaleX * texScale * customMirrorSign, actorScaleY * texScale);
           sp.rotation = actorRotation;
+          sp.skew.x = actorSkewX;
 
           const activeFlash = this.hitFlashTimers.get(actor.id);
           if (this.bufferMode === 'depth_dag') {
