@@ -681,20 +681,23 @@ export function computeActorLocomotionPose(
   }
 
   if (archetype === 'quadruped') {
-    // Wolves, hounds, boars: brisk horizontal bounding gallop (leap stretch -> paw gather compress)
-    const phase = animTimer * Math.PI * 0.62;
+    // Wolves, hounds, boars: dynamic horizontal bounding gallop (leap stretch -> paw gather compress)
+    const phase = animTimer * Math.PI * 0.65;
     const rawSin = Math.sin(phase);
     const absSin = Math.abs(rawSin);
-    const leap = Math.pow(absSin, 0.75);
-    const gather = Math.pow(1 - absSin, 2.6);
-    const gallopStretch = (leap - 0.35) * 0.072 * painterlyBoost - gather * 0.055;
+    const leap = Math.pow(absSin, 0.72);
+    const gather = Math.pow(1 - absSin, 2.4);
+    const gallopStretch = (leap - 0.34) * 0.108 * painterlyBoost - gather * 0.082;
+    const faceSign = clampedDirX >= 0 ? 1 : -1;
+    // Pitch nose slightly up at leap takeoff, drive forward-down on paw plant
+    const pitch = faceSign * (0.42 - leap) * 0.115 * painterlyBoost;
     return {
-      offsetX: clampedDirX * (leap - 0.5) * 1.9 * blend,
-      offsetY: (-leap * 3.8 * painterlyBoost + gather * 1.2) * blend,
+      offsetX: clampedDirX * (leap - 0.45) * 3.2 * painterlyBoost * blend,
+      offsetY: (-leap * 5.8 * painterlyBoost + gather * 1.8) * blend,
       scaleX: 1 + gallopStretch * blend,
-      scaleY: 1 - gallopStretch * 0.58 * blend,
-      rotation: (clampedDirX * (leap - 0.45) * 0.05 + rawSin * 0.018) * blend,
-      skewX: (-clampedDirX * (0.075 + leap * 0.045) * painterlyBoost) * blend
+      scaleY: 1 - gallopStretch * 0.62 * blend,
+      rotation: (pitch + rawSin * 0.024) * blend,
+      skewX: (-clampedDirX * (0.095 + leap * 0.065) * painterlyBoost) * blend
     };
   }
 
@@ -761,16 +764,16 @@ export function computeActorLocomotionPose(
   const stepLift = Math.pow(absSin, 0.82);
   const plantCompression = Math.pow(1 - absSin, 3.0);
 
-  const liftAmp = (isStealth ? 1.6 : 3.4) * painterlyBoost;
-  const stretchAmp = (isStealth ? 0.024 : 0.048) * painterlyBoost;
-  const swayAmp = (isStealth ? 0.02 : 0.042) * painterlyBoost;
-  const hipShiftAmp = (isStealth ? 0.65 : 1.45) * painterlyBoost;
+  const liftAmp = (isStealth ? 1.8 : 4.2) * painterlyBoost;
+  const stretchAmp = (isStealth ? 0.028 : 0.058) * painterlyBoost;
+  const swayAmp = (isStealth ? 0.024 : 0.052) * painterlyBoost;
+  const hipShiftAmp = (isStealth ? 0.8 : 1.95) * painterlyBoost;
 
-  const stretch = (stepLift - 0.42) * stretchAmp - plantCompression * (isStealth ? 0.016 : 0.032);
+  const stretch = (stepLift - 0.42) * stretchAmp - plantCompression * (isStealth ? 0.02 : 0.038);
 
   // Negative PixiJS skewX leans the upper body (above feet anchor) to the right (+X)
-  const forwardLeanAmp = isStealth ? 0.078 : isPainterlySprite ? 0.068 : 0.048;
-  const strideTorsoShear = rawSin * (isStealth ? 0.014 : 0.026) * painterlyBoost;
+  const forwardLeanAmp = isStealth ? 0.088 : isPainterlySprite ? 0.082 : 0.055;
+  const strideTorsoShear = rawSin * (isStealth ? 0.018 : 0.034) * painterlyBoost;
   const skewX = (-clampedDirX * forwardLeanAmp + strideTorsoShear) * blend;
 
   return {

@@ -126,9 +126,15 @@ import {
   resolveNonOverlappingLabelPosition,
   STOP_SETTLE_DURATION_SEC,
   TURN_PIVOT_DURATION_SEC,
+  type ActorMotionArchetype,
   type LabelRect,
   type PropReactionKind
 } from './sceneMotion';
+import {
+  ARTICULATED_FRAME_COUNT,
+  synthesizeArticulatedActorFrames,
+  synthesizeSpriteNormalMap
+} from './painterlySpriteAnimator';
 
 export type InspectorToolMode =
   | 'interact'
@@ -1085,7 +1091,7 @@ export class IsoSceneView {
   private readonly propTextureCache = new Map<string, DualPbrTexturePair>();
   private readonly customPropImageCache = new Map<string, DualPbrTexturePair>();
   private readonly customPropLoadingUrls = new Set<string>();
-  private readonly customActorImageCache = new Map<string, DualPbrTexturePair>();
+  private readonly customActorImageCache = new Map<string, DualPbrTexturePair[]>();
   private readonly customActorLoadingUrls = new Set<string>();
   private readonly customTerrainLoading = new Set<TileTerrainType>();
   public explorationAttackMode = false;
@@ -2359,9 +2365,10 @@ export class IsoSceneView {
     targetHeightPx: number,
     anchorX: number,
     anchorY: number,
-    keyOutWhiteBackground: boolean
+    keyOutWhiteBackground: boolean,
+    archetype: ActorMotionArchetype
   ): void {
-    const cacheKey = `${url}|${targetHeightPx}|${anchorX}|${anchorY}`;
+    const cacheKey = `${url}|${targetHeightPx}|${anchorX}|${anchorY}|${archetype}`;
     if (this.customActorImageCache.has(cacheKey) || this.customActorLoadingUrls.has(cacheKey)) {
       return;
     }
@@ -2381,55 +2388,45 @@ export class IsoSceneView {
         const aspect = (img.naturalWidth || targetH) / Math.max(1, img.naturalHeight || targetH);
         const targetW = Math.max(48, Math.round(targetH * aspect));
 
+        // Add generous transparent margin around the sprite so swinging paws, boots, and tails
+        // NEVER clip against texture borders during 8-frame articulated limb rotation.
+        const padX = Math.max(8, Math.round(targetW * 0.14));
+        const padY = Math.max(6, Math.round(targetH * 0.12));
+        const paddedW = targetW + padX * 2;
+        const paddedH = targetH + padY * 2;
+        const paddedAnchorX = (padX + anchorX * targetW) / paddedW;
+        const paddedAnchorY = (padY + anchorY * targetH) / paddedH;
+
         const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
+        canvas.width = paddedW;
+        canvas.height = paddedH;
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
 
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(img, 0, 0, targetW, targetH);
+        ctx.drawImage(img, padX, padY, targetW, targetH);
 
-        const imgData = ctx.getImageData(0, 0, targetW, targetH);
+        const imgData = ctx.getImageData(0, 0, paddedW, paddedH);
         const px = imgData.data;
         if (keyOutWhiteBackground) {
-          keyOutWhiteBackgroundRgba(px, targetW, targetH);
+          keyOutWhiteBackgroundRgba(px, paddedW, paddedH);
         }
 
-        // Synthesize lightweight Sobel luminance normal map for dynamic PBR lighting
-        const normalRGBA = new Uint8ClampedArray(targetW * targetH * 4);
-        const lum = new Float32Array(targetW * targetH);
-        for (let i = 0; i < targetW * targetH; i++) {
-          lum[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
-        }
-        for (let y = 0; y < targetH; y++) {
-          for (let x = 0; x < targetW; x++) {
-            const i = y * targetW + x;
-            const i4 = i * 4;
-            if (px[i4 + 3] < 10) {
-              normalRGBA[i4 + 3] = 0;
-              continue;
-            }
-            const lL = lum[y * targetW + Math.max(0, x - 1)];
-            const lR = lum[y * targetW + Math.min(targetW - 1, x + 1)];
-            const lU = lum[Math.max(0, y - 1) * targetW + x];
-            const lD = lum[Math.min(targetH - 1, y + 1) * targetW + x];
-            const nx = Math.max(-1, Math.min(1, (lL - lR) * 2.2));
-            const ny = Math.max(-1, Math.min(1, (lU - lD) * 2.2 - 0.18));
-            normalRGBA[i4] = Math.round((nx * 0.5 + 0.5) * 255);
-            normalRGBA[i4 + 1] = Math.round((ny * 0.5 + 0.5) * 255);
-            normalRGBA[i4 + 2] = 205;
-            normalRGBA[i4 + 3] = px[i4 + 3];
-          }
-        }
-
-        this.customActorImageCache.set(cacheKey, {
-          albedo: rgbaBufferToTexture(px, targetW, targetH),
-          normalMat: rgbaBufferToTexture(normalRGBA, targetW, targetH),
-          anchorX,
-          anchorY
+        // Synthesize 8 smooth articulated animation frames (0..2π phase cycle)
+        // with hinged rotational limb skinning and matching PBR normal maps.
+        const articulatedFrames = synthesizeArticulatedActorFrames(px, paddedW, paddedH, archetype);
+        const pairs: DualPbrTexturePair[] = articulatedFrames.map((frameRgba) => {
+          const normalRGBA = synthesizeSpriteNormalMap(frameRgba, paddedW, paddedH);
+          return {
+            albedo: rgbaBufferToTexture(frameRgba, paddedW, paddedH),
+            normalMat: rgbaBufferToTexture(normalRGBA, paddedW, paddedH),
+            anchorX: paddedAnchorX,
+            anchorY: paddedAnchorY
+          };
         });
+
+        this.customActorImageCache.set(cacheKey, pairs);
       } finally {
         this.customActorLoadingUrls.delete(cacheKey);
       }
@@ -2442,7 +2439,9 @@ export class IsoSceneView {
 
   private getCustomActorTexturePair(
     actor: ActorEntity,
-    rotDir: Direction8
+    rotDir: Direction8,
+    archetype: ActorMotionArchetype,
+    frameIdx: number
   ): { pair: DualPbrTexturePair; mirrorX: boolean } | null {
     const spec = resolveCustomActorSprite({
       id: actor.id,
@@ -2452,22 +2451,34 @@ export class IsoSceneView {
       mainHand: actor.recipe?.equipment?.mainHand ?? undefined
     });
     if (!spec) return null;
-    const orientation = resolveActorSpriteOrientation(rotDir, spec.defaultFacing ?? 'right');
+    const prevMotion = this.actorVisualMotion.get(actor.id);
+    const fallbackMirrorX = prevMotion
+      ? (spec.defaultFacing ?? 'right') === 'right'
+        ? prevMotion.lastMoveScreenDirX < 0
+        : prevMotion.lastMoveScreenDirX > 0
+      : false;
+    const orientation = resolveActorSpriteOrientation(
+      rotDir,
+      spec.defaultFacing ?? 'right',
+      fallbackMirrorX
+    );
     const url = orientation.view === 'back' && spec.backUrl ? spec.backUrl : spec.frontUrl;
     const targetH = spec.targetHeightPx ?? 84;
     const anchorX = spec.anchorX ?? 0.5;
     const anchorY = spec.anchorY ?? 0.88;
-    const cacheKey = `${url}|${targetH}|${anchorX}|${anchorY}`;
+    const cacheKey = `${url}|${targetH}|${anchorX}|${anchorY}|${archetype}`;
     const loaded = this.customActorImageCache.get(cacheKey);
-    if (loaded) {
-      return { pair: loaded, mirrorX: orientation.mirrorX };
+    if (loaded && loaded.length > 0) {
+      const idx = ((frameIdx % loaded.length) + loaded.length) % loaded.length;
+      return { pair: loaded[idx], mirrorX: orientation.mirrorX };
     }
     this.loadCustomActorImageTexture(
       url,
       targetH,
       anchorX,
       anchorY,
-      spec.keyOutWhiteBackground === true
+      spec.keyOutWhiteBackground === true,
+      archetype
     );
     return null;
   }
@@ -2637,9 +2648,11 @@ export class IsoSceneView {
     }
     this.customPropImageCache.clear();
     this.customPropLoadingUrls.clear();
-    for (const pair of this.customActorImageCache.values()) {
-      pair.albedo.destroy(true);
-      pair.normalMat.destroy(true);
+    for (const frames of this.customActorImageCache.values()) {
+      for (const pair of frames) {
+        pair.albedo.destroy(true);
+        pair.normalMat.destroy(true);
+      }
     }
     this.customActorImageCache.clear();
     this.customActorLoadingUrls.clear();
@@ -3929,11 +3942,13 @@ export class IsoSceneView {
         });
         const isSilentGround = archetype === 'hover' || archetype === 'slither';
         const rotDir = rotateDirection8(actor.direction, this.rotation);
-        const orient = resolveActorSpriteOrientation(rotDir, 'right');
+        const existingMotion = this.actorVisualMotion.get(actor.id);
+        const fallbackMirrorX = existingMotion ? existingMotion.lastMoveScreenDirX < 0 : false;
+        const orient = resolveActorSpriteOrientation(rotDir, 'right', fallbackMirrorX);
         const orientKey = `${orient.view}|${orient.mirrorX ? 1 : 0}`;
         const defaultFacingX = orient.mirrorX ? -0.65 : 0.65;
 
-        let motion = this.actorVisualMotion.get(actor.id);
+        let motion = existingMotion;
         if (!motion) {
           motion = {
             locomotionBlend: isMoving ? 1 : 0,
@@ -5937,13 +5952,27 @@ export class IsoSceneView {
         zMax: isDead ? actor.z + 0.25 : actor.z + 1.9,
         render: (orderIndex, totalCount) => {
           const rotDir = rotateDirection8(actor.direction, this.rotation);
-          const customActor = this.getCustomActorTexturePair(actor, rotDir);
+          const archetype = resolveActorMotionArchetype(actor.id, actor.recipe.name, {
+            isBossOrElite: actor.combat?.difficulty === 'very_hard',
+            title: actor.recipe.title
+          });
+          const isHovering = archetype === 'hover';
+          const isActorMovingNow = Boolean(actor.isMoving && actor.path && actor.path.length > 0);
+          const customFrameIdx =
+            isDead || this.reducedMotion
+              ? 0
+              : isHovering
+                ? Math.floor(this.elapsedSeconds * 12.0) % ARTICULATED_FRAME_COUNT
+                : isActorMovingNow
+                  ? Math.floor(actor.animTimer * 3.0) % ARTICULATED_FRAME_COUNT
+                  : 0;
+          const customActor = this.getCustomActorTexturePair(actor, rotDir, archetype, customFrameIdx);
           const isPainterly = Boolean(customActor);
           const facingSign = customActor
             ? customActor.mirrorX
               ? -1
               : 1
-            : rotDir >= 5 && rotDir <= 7
+            : rotDir >= 4 && rotDir <= 6
               ? -1
               : 1;
 
@@ -5959,11 +5988,6 @@ export class IsoSceneView {
           let dodgeGhostAlpha = 0;
           const baseScrX = scr.x;
           const baseScrY = scr.y;
-          const archetype = resolveActorMotionArchetype(actor.id, actor.recipe.name, {
-            isBossOrElite: actor.combat?.difficulty === 'very_hard',
-            title: actor.recipe.title
-          });
-          const isHovering = archetype === 'hover';
           const telegraphedIntent =
             !isDead && this.game.combatState.active && !isPlayer && actor.combat?.isHostile
               ? (this.getTelegraphedIntent?.(actor.id) ?? null)

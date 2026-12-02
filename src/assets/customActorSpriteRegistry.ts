@@ -70,20 +70,30 @@ export function resolveCustomActorSprite(actor: CustomActorLookup): CustomActorS
 
 /**
  * Maps an 8-way rotated isometric Direction8 (0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW)
- * into a 4-directional painterly sprite orientation (front/back + horizontal mirrorX).
+ * into a 4-directional painterly sprite orientation (front/back + horizontal mirrorX)
+ * matching true 2:1 diamond isometric screen projection (screenDx = dx - dy, screenDy = dx + dy):
+ * - 0 (N):  Up-Right   -> back,  facing RIGHT
+ * - 1 (NE): Right      -> front, facing RIGHT
+ * - 2 (E):  Down-Right -> front, facing RIGHT
+ * - 3 (SE): Down       -> front, neutral/last horizontal facing
+ * - 4 (S):  Down-Left  -> front, facing LEFT
+ * - 5 (SW): Left       -> front, facing LEFT
+ * - 6 (W):  Up-Left    -> back,  facing LEFT
+ * - 7 (NW): Up         -> back,  neutral/last horizontal facing
  */
 export function resolveActorSpriteOrientation(
   rotDir: Direction8,
-  defaultFacing: 'left' | 'right' = 'right'
+  defaultFacing: 'left' | 'right' = 'right',
+  fallbackMirrorX = false
 ): ActorSpriteOrientation {
   const view: 'front' | 'back' =
-    rotDir === 0 || rotDir === 1 || rotDir === 7 ? 'back' : 'front';
-  const isLeft = rotDir === 5 || rotDir === 6 || rotDir === 7;
-  const isRight = rotDir === 1 || rotDir === 2 || rotDir === 3;
+    rotDir === 0 || rotDir === 6 || rotDir === 7 ? 'back' : 'front';
+  const isRight = rotDir === 0 || rotDir === 1 || rotDir === 2;
+  const isLeft = rotDir === 4 || rotDir === 5 || rotDir === 6;
   const mirrorX = isLeft
     ? defaultFacing === 'right'
     : isRight
       ? defaultFacing === 'left'
-      : false;
+      : fallbackMirrorX;
   return { view, mirrorX };
 }

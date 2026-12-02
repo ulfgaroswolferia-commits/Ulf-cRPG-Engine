@@ -4676,6 +4676,10 @@ export class CrpgGameState {
         } else if (dist <= aggroDist) {
           if (npc.aggroReactionTimer === undefined) {
             npc.aggroReactionTimer = 0.65;
+            npc.direction = deltaToDirection8(
+              this.player.tileX - npc.tileX,
+              this.player.tileY - npc.tileY
+            );
             this.sayNpcBark(npc.id, 'Ktoś się zbliża...!', 1.1);
           } else {
             npc.aggroReactionTimer -= dtSeconds;
