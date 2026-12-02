@@ -1,6 +1,15 @@
 import type { ActorMotionArchetype } from './sceneMotion';
 
 export const ARTICULATED_FRAME_COUNT = 12;
+export const IDLE_ALIVE_FRAME_COUNT = 4;
+
+export interface ArticulatedActorRgbaAtlas {
+  walkFrames: Uint8ClampedArray[];
+  idleFrames: Uint8ClampedArray[];
+  attackWindup: Uint8ClampedArray;
+  attackStrike: Uint8ClampedArray;
+  hitRecoil: Uint8ClampedArray;
+}
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
@@ -236,12 +245,12 @@ interface CutoutLegSpec {
  * - Applies true diagonal quadrupedal gallop/trot phase offsets so legs genuinely scissor past each other
  * - Draws far-side legs behind the torso with subtle depth shading (0.86) and near-side legs in front
  */
-function synthesizeQuadrupedCutoutFrames(
+function synthesizeQuadrupedCutoutAtlas(
   srcRgba: Uint8ClampedArray,
   w: number,
   h: number,
   bounds: SilhouetteBounds
-): Uint8ClampedArray[] {
+): ArticulatedActorRgbaAtlas {
   const frame0 = new Uint8ClampedArray(srcRgba);
   const legCutY = bounds.minY + bounds.bh * 0.60;
   const socketOverlapPx = Math.max(4, bounds.bh * 0.085);
@@ -363,22 +372,31 @@ function synthesizeQuadrupedCutoutFrames(
   const tailPivotX = tailCutX;
   const tailPivotY = bounds.minY + bounds.bh * 0.42;
 
-  const frames: Uint8ClampedArray[] = [frame0];
-
-  for (let f = 1; f < ARTICULATED_FRAME_COUNT; f++) {
-    const theta = (f / ARTICULATED_FRAME_COUNT) * Math.PI * 2;
+  const composeQuadrupedPose = (opts: {
+    torsoDy: number;
+    torsoDx?: number;
+    torsoPitch: number;
+    tailAngle: number;
+    farLegAngle: (leg: CutoutLegSpec) => number;
+    farLegLift: (leg: CutoutLegSpec) => number;
+    nearLegAngle: (leg: CutoutLegSpec) => number;
+    nearLegLift: (leg: CutoutLegSpec) => number;
+  }): Uint8ClampedArray => {
     const canvas = new Uint8ClampedArray(w * h * 4);
+    const tdx = opts.torsoDx ?? 0;
+    const pitchCos = Math.cos(opts.torsoPitch);
+    const pitchSin = Math.sin(opts.torsoPitch);
+    const socketOffset = (px: number, py: number): { dx: number; dy: number } => {
+      const rx = px - torsoPivotX;
+      const ry = py - torsoPivotY;
+      return {
+        dx: tdx + (rx * pitchCos - ry * pitchSin - rx),
+        dy: opts.torsoDy + (rx * pitchSin + ry * pitchCos - ry)
+      };
+    };
 
-    // Subtle gallop body bounce and forward pitch
-    const torsoDy = -Math.abs(Math.sin(theta)) * (bounds.bh * 0.042);
-    const torsoPitch = Math.sin(theta) * 0.055;
-    const tailAngle = -Math.sin(theta + 0.5) * 0.24;
-
-    // 1. Far-side legs (behind torso, slightly darkened for 3D depth)
     for (const leg of farLegs) {
-      const s = Math.sin(theta + leg.phaseOffset);
-      const angle = -s * 0.40; // ±23° true hinged gallop swing!
-      const liftY = -Math.max(0, s) * (bounds.bh * 0.055);
+      const sock = socketOffset(leg.pivotX, leg.pivotY);
       blitRotatedLayer(
         canvas,
         leg.layer,
@@ -386,14 +404,14 @@ function synthesizeQuadrupedCutoutFrames(
         h,
         leg.pivotX,
         leg.pivotY,
-        angle,
-        0,
-        torsoDy * 0.65 + liftY,
+        opts.farLegAngle(leg),
+        sock.dx,
+        sock.dy + opts.farLegLift(leg),
         0.85
       );
     }
 
-    // 2. Tail whipping behind hips
+    const tailSock = socketOffset(tailPivotX, tailPivotY);
     blitRotatedLayer(
       canvas,
       tailLayer,
@@ -401,13 +419,12 @@ function synthesizeQuadrupedCutoutFrames(
       h,
       tailPivotX,
       tailPivotY,
-      tailAngle,
-      0,
-      torsoDy * 0.85,
+      opts.torsoPitch + opts.tailAngle,
+      tailSock.dx,
+      tailSock.dy,
       0.96
     );
 
-    // 3. Main torso + head (solid painted detail, zero distortion!)
     blitRotatedLayer(
       canvas,
       torsoLayer,
@@ -415,17 +432,14 @@ function synthesizeQuadrupedCutoutFrames(
       h,
       torsoPivotX,
       torsoPivotY,
-      torsoPitch,
-      0,
-      torsoDy,
+      opts.torsoPitch,
+      tdx,
+      opts.torsoDy,
       1.0
     );
 
-    // 4. Near-side legs (in front of torso, full brightness)
     for (const leg of nearLegs) {
-      const s = Math.sin(theta + leg.phaseOffset);
-      const angle = -s * 0.42; // ±24° crisp foreground stride!
-      const liftY = -Math.max(0, s) * (bounds.bh * 0.06);
+      const sock = socketOffset(leg.pivotX, leg.pivotY);
       blitRotatedLayer(
         canvas,
         leg.layer,
@@ -433,17 +447,92 @@ function synthesizeQuadrupedCutoutFrames(
         h,
         leg.pivotX,
         leg.pivotY,
-        angle,
-        0,
-        torsoDy * 0.65 + liftY,
+        opts.nearLegAngle(leg),
+        sock.dx,
+        sock.dy + opts.nearLegLift(leg),
         1.0
       );
     }
 
-    frames.push(canvas);
+    return canvas;
+  };
+
+  const walkFrames: Uint8ClampedArray[] = [frame0];
+  for (let f = 1; f < ARTICULATED_FRAME_COUNT; f++) {
+    const theta = (f / ARTICULATED_FRAME_COUNT) * Math.PI * 2;
+    const torsoDy = -Math.abs(Math.sin(theta)) * (bounds.bh * 0.042);
+    const torsoPitch = Math.sin(theta) * 0.055;
+    const tailAngle = -Math.sin(theta + 0.5) * 0.24;
+
+    walkFrames.push(
+      composeQuadrupedPose({
+        torsoDy,
+        torsoPitch,
+        tailAngle,
+        farLegAngle: (leg) => -Math.sin(theta + leg.phaseOffset) * 0.40,
+        farLegLift: (leg) => -Math.max(0, Math.sin(theta + leg.phaseOffset)) * (bounds.bh * 0.055),
+        nearLegAngle: (leg) => -Math.sin(theta + leg.phaseOffset) * 0.42,
+        nearLegLift: (leg) => -Math.max(0, Math.sin(theta + leg.phaseOffset)) * (bounds.bh * 0.06)
+      })
+    );
   }
 
-  return frames;
+  // Living idle (4 frames): all 4 paws planted solidly while tail gently swishes & chest breathes
+  const idleFrames: Uint8ClampedArray[] = [frame0];
+  for (let i = 1; i < IDLE_ALIVE_FRAME_COUNT; i++) {
+    const ph = (i / IDLE_ALIVE_FRAME_COUNT) * Math.PI * 2;
+    const swish = Math.sin(ph);
+    const breath = Math.sin(ph);
+    idleFrames.push(
+      composeQuadrupedPose({
+        torsoDy: breath * (bounds.bh * 0.012),
+        torsoPitch: breath * 0.016,
+        tailAngle: swish * 0.22,
+        farLegAngle: () => 0,
+        farLegLift: () => 0,
+        nearLegAngle: () => 0,
+        nearLegLift: () => 0
+      })
+    );
+  }
+
+  // Attack Wind-up: coiled hindquarters, torso pulled slightly back, front paws lifted to pounce
+  const attackWindup = composeQuadrupedPose({
+    torsoDy: bounds.bh * 0.035,
+    torsoDx: -bounds.bw * 0.035,
+    torsoPitch: -0.14,
+    tailAngle: 0.28,
+    farLegAngle: (leg) => (leg.pivotX >= midX ? -0.24 : 0.18),
+    farLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.045 : 0),
+    nearLegAngle: (leg) => (leg.pivotX >= midX ? -0.28 : 0.20),
+    nearLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.055 : 0)
+  });
+
+  // Attack Strike: full dynamic pounce forward — front paws reaching far forward, hind legs driving cleanly
+  const attackStrike = composeQuadrupedPose({
+    torsoDy: -bounds.bh * 0.032,
+    torsoDx: bounds.bw * 0.026,
+    torsoPitch: 0.13,
+    tailAngle: -0.10,
+    farLegAngle: (leg) => (leg.pivotX >= midX ? -0.40 : 0.30),
+    farLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.048 : -bounds.bh * 0.022),
+    nearLegAngle: (leg) => (leg.pivotX >= midX ? -0.44 : 0.32),
+    nearLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.055 : -bounds.bh * 0.025)
+  });
+
+  // Hit Recoil: torso snapped backward, front paws lifted off balance
+  const hitRecoil = composeQuadrupedPose({
+    torsoDy: -bounds.bh * 0.018,
+    torsoDx: -bounds.bw * 0.045,
+    torsoPitch: -0.22,
+    tailAngle: 0.32,
+    farLegAngle: (leg) => (leg.pivotX >= midX ? -0.22 : 0.14),
+    farLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.05 : 0),
+    nearLegAngle: (leg) => (leg.pivotX >= midX ? -0.26 : 0.16),
+    nearLegLift: (leg) => (leg.pivotX >= midX ? -bounds.bh * 0.06 : 0)
+  });
+
+  return { walkFrames, idleFrames, attackWindup, attackStrike, hitRecoil };
 }
 
 /**
@@ -452,13 +541,13 @@ function synthesizeQuadrupedCutoutFrames(
  * - Separates torso/upper body, far leg, and near leg
  * - Legs swing in exact counter-phase (±21°) with foot lift and far-leg depth shading (0.87)
  */
-function synthesizeBipedCutoutFrames(
+function synthesizeBipedCutoutAtlas(
   srcRgba: Uint8ClampedArray,
   w: number,
   h: number,
   bounds: SilhouetteBounds,
   archetype: ActorMotionArchetype
-): Uint8ClampedArray[] {
+): ArticulatedActorRgbaAtlas {
   const frame0 = new Uint8ClampedArray(srcRgba);
   const hipY = bounds.minY + bounds.bh * 0.58;
   const overlapPx = Math.max(4, bounds.bh * 0.08);
@@ -506,19 +595,19 @@ function synthesizeBipedCutoutFrames(
 
   const torsoPivotX = bounds.minX + bounds.bw * 0.5;
   const torsoPivotY = hipY - bounds.bh * 0.06;
-  const frames: Uint8ClampedArray[] = [frame0];
 
-  for (let f = 1; f < ARTICULATED_FRAME_COUNT; f++) {
-    const theta = (f / ARTICULATED_FRAME_COUNT) * Math.PI * 2;
-    const s = Math.sin(theta);
+  const composeBipedPose = (opts: {
+    torsoDy: number;
+    torsoDx?: number;
+    torsoAngle: number;
+    leftAngle: number;
+    leftLift: number;
+    rightAngle: number;
+    rightLift: number;
+  }): Uint8ClampedArray => {
     const canvas = new Uint8ClampedArray(w * h * 4);
+    const tdx = opts.torsoDx ?? 0;
 
-    const torsoDy = -Math.abs(s) * (bounds.bh * 0.032) * amp;
-    const torsoSway = s * 0.045 * amp;
-
-    // 1. Far/left leg (behind torso, subtle depth shadow)
-    const leftAngle = s * 0.36 * amp;
-    const leftLift = -Math.max(0, -s) * (bounds.bh * 0.045) * amp;
     blitRotatedLayer(
       canvas,
       leftLegLayer,
@@ -526,13 +615,12 @@ function synthesizeBipedCutoutFrames(
       h,
       leftCenterX,
       hipY,
-      leftAngle,
-      0,
-      torsoDy * 0.5 + leftLift,
+      opts.leftAngle,
+      tdx * 0.35,
+      opts.torsoDy * 0.5 + opts.leftLift,
       0.87
     );
 
-    // 2. Upper torso, head, weapon & cloak
     blitRotatedLayer(
       canvas,
       torsoLayer,
@@ -540,15 +628,12 @@ function synthesizeBipedCutoutFrames(
       h,
       torsoPivotX,
       torsoPivotY,
-      torsoSway,
-      0,
-      torsoDy,
+      opts.torsoAngle,
+      tdx,
+      opts.torsoDy,
       1.0
     );
 
-    // 3. Near/right leg (in front, counter-phase)
-    const rightAngle = -s * 0.36 * amp;
-    const rightLift = -Math.max(0, s) * (bounds.bh * 0.045) * amp;
     blitRotatedLayer(
       canvas,
       rightLegLayer,
@@ -556,29 +641,95 @@ function synthesizeBipedCutoutFrames(
       h,
       rightCenterX,
       hipY,
-      rightAngle,
-      0,
-      torsoDy * 0.5 + rightLift,
+      opts.rightAngle,
+      tdx * 0.35,
+      opts.torsoDy * 0.5 + opts.rightLift,
       1.0
     );
 
-    frames.push(canvas);
+    return canvas;
+  };
+
+  const walkFrames: Uint8ClampedArray[] = [frame0];
+  for (let f = 1; f < ARTICULATED_FRAME_COUNT; f++) {
+    const theta = (f / ARTICULATED_FRAME_COUNT) * Math.PI * 2;
+    const s = Math.sin(theta);
+    walkFrames.push(
+      composeBipedPose({
+        torsoDy: -Math.abs(s) * (bounds.bh * 0.032) * amp,
+        torsoAngle: s * 0.045 * amp,
+        leftAngle: s * 0.36 * amp,
+        leftLift: -Math.max(0, -s) * (bounds.bh * 0.045) * amp,
+        rightAngle: -s * 0.36 * amp,
+        rightLift: -Math.max(0, s) * (bounds.bh * 0.045) * amp
+      })
+    );
   }
 
-  return frames;
+  // Living idle (4 frames): boots planted cleanly while torso breathes and shifts subtle weight
+  const idleFrames: Uint8ClampedArray[] = [frame0];
+  for (let i = 1; i < IDLE_ALIVE_FRAME_COUNT; i++) {
+    const ph = (i / IDLE_ALIVE_FRAME_COUNT) * Math.PI * 2;
+    const breath = Math.sin(ph);
+    idleFrames.push(
+      composeBipedPose({
+        torsoDy: breath * (bounds.bh * 0.011),
+        torsoAngle: breath * 0.022,
+        leftAngle: 0,
+        leftLift: 0,
+        rightAngle: 0,
+        rightLift: 0
+      })
+    );
+  }
+
+  // Attack Wind-up: torso and weapon coiled back (-12°), wide braced stance
+  const attackWindup = composeBipedPose({
+    torsoDy: bounds.bh * 0.022,
+    torsoDx: -bounds.bw * 0.03,
+    torsoAngle: -0.21,
+    leftAngle: 0.20,
+    leftLift: 0,
+    rightAngle: -0.18,
+    rightLift: -bounds.bh * 0.02
+  });
+
+  // Attack Strike: explosive forward lunge (+16°), deep forward leg drive
+  const attackStrike = composeBipedPose({
+    torsoDy: bounds.bh * 0.032,
+    torsoDx: bounds.bw * 0.055,
+    torsoAngle: 0.28,
+    leftAngle: 0.36,
+    leftLift: 0,
+    rightAngle: -0.34,
+    rightLift: -bounds.bh * 0.025
+  });
+
+  // Hit Recoil: upper torso snapped backward (-15°), front boot lifted off balance
+  const hitRecoil = composeBipedPose({
+    torsoDy: -bounds.bh * 0.012,
+    torsoDx: -bounds.bw * 0.045,
+    torsoAngle: -0.26,
+    leftAngle: 0.16,
+    leftLift: 0,
+    rightAngle: -0.24,
+    rightLift: -bounds.bh * 0.045
+  });
+
+  return { walkFrames, idleFrames, attackWindup, attackStrike, hitRecoil };
 }
 
 /**
- * Smooth wave animation for slithering snakes and hovering spectral beings.
+ * Smooth wave animation atlas for slithering snakes and hovering spectral beings.
  */
-function synthesizeWaveFrames(
+function synthesizeWaveAtlas(
   srcRgba: Uint8ClampedArray,
   w: number,
   h: number,
   archetype: 'slither' | 'hover'
-): Uint8ClampedArray[] {
+): ArticulatedActorRgbaAtlas {
   const frame0 = new Uint8ClampedArray(srcRgba);
-  const frames: Uint8ClampedArray[] = [frame0];
+  const walkFrames: Uint8ClampedArray[] = [frame0];
   const invW = 1 / Math.max(1, w - 1);
   const invH = 1 / Math.max(1, h - 1);
 
@@ -608,18 +759,42 @@ function synthesizeWaveFrames(
         out[idx + 3] = Math.min(255, Math.round(a * 255));
       }
     }
-    frames.push(out);
+    walkFrames.push(out);
   }
-  return frames;
+
+  return {
+    walkFrames,
+    idleFrames: [walkFrames[0], walkFrames[3], walkFrames[6], walkFrames[9]],
+    attackWindup: walkFrames[9],
+    attackStrike: walkFrames[3],
+    hitRecoil: walkFrames[8]
+  };
 }
 
 /**
- * Synthesizes 12 smooth, multi-layer cut-out skeletal animation frames
- * from any single-frame painterly actor sprite:
- * - Frame 0 is always the exact untouched source artwork for razor-sharp idle rendering.
- * - Quadrupeds get independent front/hind near & far legs + whipping tail + torso suspension.
- * - Bipeds get independent alternating near & far legs + torso counter-sway.
- * - Snakes & hovering spirits get continuous sinusoidal body/cloth wave animation.
+ * Synthesizes a complete multi-layer cut-out skeletal animation atlas:
+ * - 12 smooth walk/gallop frames
+ * - 4 subtle living-idle frames (swishing tail / breathing chest with planted feet)
+ * - Dedicated combat action poses: attackWindup, attackStrike, hitRecoil
+ */
+export function synthesizeArticulatedActorAtlas(
+  srcRgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  archetype: ActorMotionArchetype
+): ArticulatedActorRgbaAtlas {
+  if (archetype === 'slither' || archetype === 'hover') {
+    return synthesizeWaveAtlas(srcRgba, width, height, archetype);
+  }
+  const bounds = computeSilhouetteBounds(srcRgba, width, height);
+  if (archetype === 'quadruped') {
+    return synthesizeQuadrupedCutoutAtlas(srcRgba, width, height, bounds);
+  }
+  return synthesizeBipedCutoutAtlas(srcRgba, width, height, bounds, archetype);
+}
+
+/**
+ * Convenience wrapper returning the 12 walk/gallop frames of the cut-out skeletal atlas.
  */
 export function synthesizeArticulatedActorFrames(
   srcRgba: Uint8ClampedArray,
@@ -627,14 +802,7 @@ export function synthesizeArticulatedActorFrames(
   height: number,
   archetype: ActorMotionArchetype
 ): Uint8ClampedArray[] {
-  if (archetype === 'slither' || archetype === 'hover') {
-    return synthesizeWaveFrames(srcRgba, width, height, archetype);
-  }
-  const bounds = computeSilhouetteBounds(srcRgba, width, height);
-  if (archetype === 'quadruped') {
-    return synthesizeQuadrupedCutoutFrames(srcRgba, width, height, bounds);
-  }
-  return synthesizeBipedCutoutFrames(srcRgba, width, height, bounds, archetype);
+  return synthesizeArticulatedActorAtlas(srcRgba, width, height, archetype).walkFrames;
 }
 
 /**

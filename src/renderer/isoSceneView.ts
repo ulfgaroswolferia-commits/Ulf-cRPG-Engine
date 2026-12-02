@@ -132,7 +132,8 @@ import {
 } from './sceneMotion';
 import {
   ARTICULATED_FRAME_COUNT,
-  synthesizeArticulatedActorFrames,
+  IDLE_ALIVE_FRAME_COUNT,
+  synthesizeArticulatedActorAtlas,
   synthesizeSpriteNormalMap
 } from './painterlySpriteAnimator';
 
@@ -1091,7 +1092,16 @@ export class IsoSceneView {
   private readonly propTextureCache = new Map<string, DualPbrTexturePair>();
   private readonly customPropImageCache = new Map<string, DualPbrTexturePair>();
   private readonly customPropLoadingUrls = new Set<string>();
-  private readonly customActorImageCache = new Map<string, DualPbrTexturePair[]>();
+  private readonly customActorImageCache = new Map<
+    string,
+    {
+      walkFrames: DualPbrTexturePair[];
+      idleFrames: DualPbrTexturePair[];
+      attackWindup: DualPbrTexturePair;
+      attackStrike: DualPbrTexturePair;
+      hitRecoil: DualPbrTexturePair;
+    }
+  >();
   private readonly customActorLoadingUrls = new Set<string>();
   private readonly customTerrainLoading = new Set<TileTerrainType>();
   public explorationAttackMode = false;
@@ -2413,10 +2423,10 @@ export class IsoSceneView {
           keyOutWhiteBackgroundRgba(px, paddedW, paddedH);
         }
 
-        // Synthesize 8 smooth articulated animation frames (0..2π phase cycle)
-        // with hinged rotational limb skinning and matching PBR normal maps.
-        const articulatedFrames = synthesizeArticulatedActorFrames(px, paddedW, paddedH, archetype);
-        const pairs: DualPbrTexturePair[] = articulatedFrames.map((frameRgba) => {
+        // Synthesize full multi-layer cut-out skeletal atlas:
+        // 12 walk/gallop frames + 4 living-idle frames + combat wind-up / strike / recoil poses.
+        const atlas = synthesizeArticulatedActorAtlas(px, paddedW, paddedH, archetype);
+        const bakePair = (frameRgba: Uint8ClampedArray): DualPbrTexturePair => {
           const normalRGBA = synthesizeSpriteNormalMap(frameRgba, paddedW, paddedH);
           return {
             albedo: rgbaBufferToTexture(frameRgba, paddedW, paddedH),
@@ -2424,9 +2434,19 @@ export class IsoSceneView {
             anchorX: paddedAnchorX,
             anchorY: paddedAnchorY
           };
-        });
+        };
 
-        this.customActorImageCache.set(cacheKey, pairs);
+        const walkFrames = atlas.walkFrames.map(bakePair);
+        // Reuse frame 0 texture for idleFrames[0] (identical untouched source pixels)
+        const idleFrames = [walkFrames[0], ...atlas.idleFrames.slice(1).map(bakePair)];
+
+        this.customActorImageCache.set(cacheKey, {
+          walkFrames,
+          idleFrames,
+          attackWindup: bakePair(atlas.attackWindup),
+          attackStrike: bakePair(atlas.attackStrike),
+          hitRecoil: bakePair(atlas.hitRecoil)
+        });
       } finally {
         this.customActorLoadingUrls.delete(cacheKey);
       }
@@ -2441,7 +2461,12 @@ export class IsoSceneView {
     actor: ActorEntity,
     rotDir: Direction8,
     archetype: ActorMotionArchetype,
-    frameIdx: number
+    pose:
+      | { kind: 'walk'; frameIdx: number }
+      | { kind: 'idle'; frameIdx: number }
+      | { kind: 'attackWindup' }
+      | { kind: 'attackStrike' }
+      | { kind: 'hitRecoil' }
   ): { pair: DualPbrTexturePair; mirrorX: boolean } | null {
     const spec = resolveCustomActorSprite({
       id: actor.id,
@@ -2468,9 +2493,26 @@ export class IsoSceneView {
     const anchorY = spec.anchorY ?? 0.88;
     const cacheKey = `${url}|${targetH}|${anchorX}|${anchorY}|${archetype}`;
     const loaded = this.customActorImageCache.get(cacheKey);
-    if (loaded && loaded.length > 0) {
-      const idx = ((frameIdx % loaded.length) + loaded.length) % loaded.length;
-      return { pair: loaded[idx], mirrorX: orientation.mirrorX };
+    if (loaded && loaded.walkFrames.length > 0) {
+      let pair: DualPbrTexturePair;
+      if (pose.kind === 'hitRecoil') {
+        pair = loaded.hitRecoil;
+      } else if (pose.kind === 'attackWindup') {
+        pair = loaded.attackWindup;
+      } else if (pose.kind === 'attackStrike') {
+        pair = loaded.attackStrike;
+      } else if (pose.kind === 'idle') {
+        const idx =
+          ((pose.frameIdx % loaded.idleFrames.length) + loaded.idleFrames.length) %
+          loaded.idleFrames.length;
+        pair = loaded.idleFrames[idx];
+      } else {
+        const idx =
+          ((pose.frameIdx % loaded.walkFrames.length) + loaded.walkFrames.length) %
+          loaded.walkFrames.length;
+        pair = loaded.walkFrames[idx];
+      }
+      return { pair, mirrorX: orientation.mirrorX };
     }
     this.loadCustomActorImageTexture(
       url,
@@ -2648,8 +2690,17 @@ export class IsoSceneView {
     }
     this.customPropImageCache.clear();
     this.customPropLoadingUrls.clear();
-    for (const frames of this.customActorImageCache.values()) {
-      for (const pair of frames) {
+    for (const atlas of this.customActorImageCache.values()) {
+      const seen = new Set<DualPbrTexturePair>();
+      for (const pair of [
+        ...atlas.walkFrames,
+        ...atlas.idleFrames,
+        atlas.attackWindup,
+        atlas.attackStrike,
+        atlas.hitRecoil
+      ]) {
+        if (seen.has(pair)) continue;
+        seen.add(pair);
         pair.albedo.destroy(true);
         pair.normalMat.destroy(true);
       }
@@ -5958,15 +6009,47 @@ export class IsoSceneView {
           });
           const isHovering = archetype === 'hover';
           const isActorMovingNow = Boolean(actor.isMoving && actor.path && actor.path.length > 0);
-          const customFrameIdx =
-            isDead || this.reducedMotion
-              ? 0
-              : isHovering
-                ? Math.floor(this.elapsedSeconds * 12.0) % ARTICULATED_FRAME_COUNT
-                : isActorMovingNow
-                  ? Math.floor(actor.animTimer * 3.0) % ARTICULATED_FRAME_COUNT
-                  : 0;
-          const customActor = this.getCustomActorTexturePair(actor, rotDir, archetype, customFrameIdx);
+          let customPose:
+            | { kind: 'walk'; frameIdx: number }
+            | { kind: 'idle'; frameIdx: number }
+            | { kind: 'attackWindup' }
+            | { kind: 'attackStrike' }
+            | { kind: 'hitRecoil' };
+
+          if (isDead || this.reducedMotion) {
+            customPose = { kind: 'walk', frameIdx: 0 };
+          } else if (actor.hitRecoilTimer && actor.hitRecoilTimer > 0) {
+            customPose = { kind: 'hitRecoil' };
+          } else if (actor.attackAnimTimer && actor.attackAnimTimer > 0) {
+            const maxT = actor.attackAnimMaxTimer || 0.22;
+            const progress = 1 - Math.max(0, actor.attackAnimTimer) / maxT;
+            customPose =
+              progress < 0.24
+                ? { kind: 'attackWindup' }
+                : progress < 0.72
+                  ? { kind: 'attackStrike' }
+                  : { kind: 'idle', frameIdx: 0 };
+          } else if (isHovering) {
+            customPose = {
+              kind: 'walk',
+              frameIdx: Math.floor(this.elapsedSeconds * 12.0) % ARTICULATED_FRAME_COUNT
+            };
+          } else if (isActorMovingNow) {
+            customPose = {
+              kind: 'walk',
+              frameIdx: Math.floor(actor.animTimer * 3.0) % ARTICULATED_FRAME_COUNT
+            };
+          } else {
+            // Subtle living idle (swishing tail / breathing chest with planted feet)
+            const idleSeed = actor.id.charCodeAt(actor.id.length - 1) * 0.37;
+            const idleFps = archetype === 'quadruped' ? 3.8 : 2.6;
+            customPose = {
+              kind: 'idle',
+              frameIdx:
+                Math.floor((this.elapsedSeconds + idleSeed) * idleFps) % IDLE_ALIVE_FRAME_COUNT
+            };
+          }
+          const customActor = this.getCustomActorTexturePair(actor, rotDir, archetype, customPose);
           const isPainterly = Boolean(customActor);
           const facingSign = customActor
             ? customActor.mirrorX
