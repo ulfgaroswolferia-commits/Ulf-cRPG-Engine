@@ -767,8 +767,9 @@ interface FloatingParticle {
   maxLife: number;
   color: number;
   size: number;
-  kind?: 'ember' | 'mote' | 'leaf' | 'firefly' | 'mist' | 'dust' | 'smoke' | 'moth';
+  kind?: 'ember' | 'mote' | 'leaf' | 'firefly' | 'mist' | 'dust' | 'smoke' | 'moth' | 'blood' | 'blood_mist';
   phase?: number;
+  groundZ?: number;
 }
 
 interface AmbientBird {
@@ -1316,9 +1317,11 @@ export class IsoSceneView {
           evt.target.y,
           evt.target.z + 0.8,
           true,
-          evt.outcome.mitigatedByArmor > 0
+          evt.outcome.mitigatedByArmor > 0,
+          evt.target.x - evt.attacker.x,
+          evt.target.y - evt.attacker.y
         );
-        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.35 : 1.05);
+        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.15 : 0.85);
         this.hitFlashTimers.set(evt.target.id, { life: 0, maxLife: 0.14, color: 0xffe08a });
         this.spawnShockwaveRing(evt.target.x, evt.target.y, evt.target.z, 34, 0xd97706);
         emitAttackStrike(0xf5c451, 1.45, false);
@@ -1335,10 +1338,12 @@ export class IsoSceneView {
         evt.target.y,
         evt.target.z + 0.8,
         false,
-        evt.outcome.mitigatedByArmor > 0
+        evt.outcome.mitigatedByArmor > 0,
+        evt.target.x - evt.attacker.x,
+        evt.target.y - evt.attacker.y
       );
       if (targetDead || evt.outcome.damageDealt >= 6) {
-        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.25 : 0.78);
+        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.05 : 0.65);
       }
       this.hitFlashTimers.set(evt.target.id, { life: 0, maxLife: 0.1, color: 0xfff2e0 });
       emitAttackStrike(0xdbe4ee, 1.0, false);
@@ -4007,6 +4012,30 @@ export class IsoSceneView {
         p.x += (p.vx + Math.sin(ph) * 0.14) * dt;
         p.y += (p.vy + Math.cos(ph * 0.85) * 0.08) * dt;
         p.z += p.vz * dt;
+      } else if (p.kind === 'blood') {
+        // Real ballistic arc with gravity & air drag — droplets arc cleanly across torso and drop to ground
+        const drag = Math.max(0, 1 - 1.5 * dt);
+        p.vx *= drag;
+        p.vy *= drag;
+        p.vz -= 7.2 * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.z += p.vz * dt;
+        const floorZ = p.groundZ ?? 0;
+        if (p.z <= floorZ) {
+          p.z = floorZ;
+          this.particles.splice(i, 1);
+          continue;
+        }
+      } else if (p.kind === 'blood_mist') {
+        // Short-lived impact aerosol mist that quickly decelerates and dissipates
+        const drag = Math.max(0, 1 - 5.5 * dt);
+        p.vx *= drag;
+        p.vy *= drag;
+        p.vz = p.vz * drag - 1.2 * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.z = Math.max(p.groundZ ?? 0, p.z + p.vz * dt);
       } else if (p.kind === 'moth') {
         const ph = (p.phase ?? 0) + p.life * 6.4;
         p.x += (p.vx + Math.cos(ph) * 0.55) * dt;
@@ -4569,8 +4598,8 @@ export class IsoSceneView {
       y: worldY + (Math.random() - 0.5) * 0.42,
       z: worldZ,
       kind,
-      radius: (kind === 'blood' ? 14 + Math.random() * 8 : 10 + Math.random() * 5) * scale,
-      alpha: kind === 'ash' ? 0.34 : kind === 'blood' ? 0.68 + Math.random() * 0.18 : 0.48 + Math.random() * 0.14,
+      radius: (kind === 'blood' ? 5.5 + Math.random() * 3.5 : 10 + Math.random() * 5) * scale,
+      alpha: kind === 'ash' ? 0.34 : kind === 'blood' ? 0.46 + Math.random() * 0.14 : 0.48 + Math.random() * 0.14,
       seed: Math.random() * 100
     });
     if (this.groundDecals.length > 65) {
@@ -4662,30 +4691,83 @@ export class IsoSceneView {
     worldY: number,
     worldZ: number,
     isCritical: boolean,
-    isArmored: boolean
+    isArmored: boolean,
+    impactDirX = 0,
+    impactDirY = 0
   ): void {
-    const bloodColors = [0xdc1c1c, 0xb71212, 0x990a0a, 0x7a0505, 0xef2b2b];
+    // Desaturated dark cRPG blood palette (deep oxblood/maroon — stays realistic under atmospheric postFilter)
+    const bloodColors = [0x450b0b, 0x330808, 0x570f0f, 0x260606, 0x631313];
+    const mistColors = [0x3b0909, 0x4d0d0d, 0x2b0707];
     const sparkColors = [0xffea00, 0xffd600, 0xff9100, 0xffffff];
 
-    const count = isCritical ? 38 : 24;
-    for (let i = 0; i < count; i++) {
-      const angle = Math.random() * Math.PI * 2;
-      const speed = (isCritical ? 1.2 : 0.9) + Math.random() * 2.4;
-      const isSpark = isArmored && Math.random() < 0.45;
+    const hasDir = Math.hypot(impactDirX, impactDirY) > 0.01;
+    const baseAngle = hasDir ? Math.atan2(impactDirY, impactDirX) : Math.random() * Math.PI * 2;
+    const floorZ = Math.max(0, Math.floor(worldZ));
+
+    // Layer 1: Subtle dark blood mist burst right at the wound site
+    const mistCount = isCritical ? 5 : 3;
+    for (let i = 0; i < mistCount; i++) {
+      const spread = hasDir ? (Math.random() - 0.5) * 1.05 : Math.random() * Math.PI * 2;
+      const ang = baseAngle + spread;
+      const spd = 0.45 + Math.random() * 0.95;
       this.particles.push({
-        x: worldX + (Math.random() - 0.5) * 0.32,
-        y: worldY + (Math.random() - 0.5) * 0.32,
-        z: worldZ + (Math.random() - 0.5) * 0.32,
-        vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed,
-        vz: (isSpark ? 1.4 : 0.75) + Math.random() * 1.15,
+        x: worldX + (Math.random() - 0.5) * 0.12,
+        y: worldY + (Math.random() - 0.5) * 0.12,
+        z: worldZ + (Math.random() - 0.5) * 0.12,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        vz: 0.35 + Math.random() * 0.45,
         life: 0,
-        maxLife: isSpark ? 0.38 + Math.random() * 0.28 : 0.75 + Math.random() * 0.55,
-        color: isSpark
-          ? sparkColors[Math.floor(Math.random() * sparkColors.length)]
-          : bloodColors[Math.floor(Math.random() * bloodColors.length)],
-        size: isSpark ? 2.0 + Math.random() * 1.3 : 3.2 + Math.random() * 2.8
+        maxLife: 0.18 + Math.random() * 0.12,
+        color: mistColors[Math.floor(Math.random() * mistColors.length)],
+        size: (isCritical ? 5.2 : 4.0) + Math.random() * 2.6,
+        kind: 'blood_mist',
+        groundZ: floorZ
       });
+    }
+
+    // Layer 2: Directional ballistic blood droplets & streaks arcing downward with gravity
+    const dropCount = isCritical ? 24 : 15;
+    for (let i = 0; i < dropCount; i++) {
+      const isBackSpray = Math.random() < 0.2;
+      const coneSpread = isBackSpray
+        ? Math.PI + (Math.random() - 0.5) * 1.3
+        : hasDir
+          ? (Math.random() - 0.5) * 0.85
+          : Math.random() * Math.PI * 2;
+      const angle = baseAngle + coneSpread;
+      const speed = (isBackSpray ? 0.6 : isCritical ? 1.8 : 1.35) + Math.random() * (isCritical ? 2.4 : 1.85);
+      const isSpark = isArmored && Math.random() < 0.38;
+
+      if (isSpark) {
+        this.particles.push({
+          x: worldX + (Math.random() - 0.5) * 0.16,
+          y: worldY + (Math.random() - 0.5) * 0.16,
+          z: worldZ + (Math.random() - 0.5) * 0.16,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          vz: 1.2 + Math.random() * 1.1,
+          life: 0,
+          maxLife: 0.24 + Math.random() * 0.18,
+          color: sparkColors[Math.floor(Math.random() * sparkColors.length)],
+          size: 1.7 + Math.random() * 1.0
+        });
+      } else {
+        this.particles.push({
+          x: worldX + (Math.random() - 0.5) * 0.14,
+          y: worldY + (Math.random() - 0.5) * 0.14,
+          z: worldZ + (Math.random() - 0.5) * 0.14,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          vz: (isCritical ? 2.1 : 1.65) + Math.random() * 1.55,
+          life: 0,
+          maxLife: 0.32 + Math.random() * 0.24,
+          color: bloodColors[Math.floor(Math.random() * bloodColors.length)],
+          size: 1.2 + Math.random() * 1.4,
+          kind: 'blood',
+          groundZ: floorZ
+        });
+      }
     }
   }
 
@@ -4873,30 +4955,21 @@ export class IsoSceneView {
       for (const d of this.groundDecals) {
         const rotD = toRotatedContinuous(d.x, d.y, mapW, mapH, this.rotation);
         const scrD = gridToScreen(rotD.rx, rotD.ry, d.z);
-        const outerCol = d.kind === 'ichor' ? 0x244225 : d.kind === 'ash' ? 0x8ca4ba : 0x820c0c;
-        const innerCol = d.kind === 'ichor' ? 0x162b17 : d.kind === 'ash' ? 0x5b6f82 : 0x4a0505;
-        decalGfx
-          .ellipse(scrD.x, scrD.y, d.radius, d.radius * 0.52)
-          .fill({ color: outerCol, alpha: d.alpha * 0.82 })
-          .ellipse(
-            scrD.x + Math.sin(d.seed) * d.radius * 0.25,
-            scrD.y + Math.cos(d.seed) * d.radius * 0.12,
-            d.radius * 0.64,
-            d.radius * 0.32
-          )
-          .fill({ color: innerCol, alpha: d.alpha * 0.92 });
-        // 4 organic satellite droplets
-        for (let k = 1; k <= 4; k++) {
-          const ang = d.seed * 1.7 + k * 1.65;
-          const dist = d.radius * (0.72 + k * 0.2);
+        const outerCol = d.kind === 'ichor' ? 0x244225 : d.kind === 'ash' ? 0x8ca4ba : 0x260808;
+        const innerCol = d.kind === 'ichor' ? 0x162b17 : d.kind === 'ash' ? 0x5b6f82 : 0x170505;
+        // Scatter irregular dark splatter flecks instead of a uniform oval puddle
+        for (let k = 0; k < 6; k++) {
+          const ang = d.seed * 1.9 + k * 1.18;
+          const dist = k === 0 ? 0 : d.radius * (0.45 + (k % 3) * 0.42 + k * 0.1);
+          const dropR = k === 0 ? d.radius * 0.48 : Math.max(1.1, d.radius * (0.28 - k * 0.032));
           decalGfx
             .ellipse(
               scrD.x + Math.cos(ang) * dist,
               scrD.y + Math.sin(ang) * dist * 0.5,
-              d.radius * (0.28 - k * 0.03),
-              d.radius * (0.14 - k * 0.015)
+              dropR,
+              dropR * 0.52
             )
-            .fill({ color: outerCol, alpha: d.alpha * 0.78 });
+            .fill({ color: k % 2 === 0 ? innerCol : outerCol, alpha: d.alpha * (k === 0 ? 0.72 : 0.62) });
         }
       }
     }
@@ -6607,33 +6680,39 @@ export class IsoSceneView {
           if (this.bufferMode === 'final_pbr') {
             const shadowGfx = this.groundShadowsGraphics;
             if (isDead) {
-              // Rich expanding multi-lobe crimson blood pool beneath fallen beast/corpse
+              // Grounded dark dried-blood splatters tucked directly under the fallen body (desaturated oxblood)
               const seed = (actor.id.charCodeAt(actor.id.length - 1) || 7) * 1.37;
+              const baseY = groundScrY - (isNative3D ? 4 : 0);
+              // Soft dark contact shadow directly under the fallen body
               shadowGfx
-                .ellipse(groundScrX, groundScrY + 2, 40 * bloodPoolScale, 20 * bloodPoolScale)
-                .fill({ color: 0x820c0c, alpha: 0.84 * bloodPoolScale })
-                .ellipse(groundScrX + 4, groundScrY + 3, 29 * bloodPoolScale, 14.5 * bloodPoolScale)
-                .fill({ color: 0x580606, alpha: 0.92 * bloodPoolScale })
-                .ellipse(groundScrX + 2, groundScrY + 2, 16 * bloodPoolScale, 8 * bloodPoolScale)
-                .fill({ color: 0x2c0303, alpha: 0.96 * bloodPoolScale });
-              // Radiating blood trickles & droplets around the fallen body
-              for (let k = 0; k < 4; k++) {
-                const ang = seed + k * 1.58;
-                const rx = Math.cos(ang) * (30 + (k % 2) * 11) * bloodPoolScale;
-                const ry = Math.sin(ang) * (15 + (k % 2) * 5.5) * bloodPoolScale;
+                .ellipse(groundScrX, baseY, 20 * bloodPoolScale, 8 * bloodPoolScale)
+                .fill({ color: 0x090404, alpha: 0.36 * bloodPoolScale });
+              // Irregular, scattered dark dried-blood splatters & flecks (no large circular puddle)
+              const splatters = [
+                { ox: 2, oy: 1, rx: 6.5, ry: 3.1, c: 0x240808, al: 0.68 },
+                { ox: -5, oy: 3, rx: 4.8, ry: 2.3, c: 0x1a0606, al: 0.74 },
+                { ox: 9, oy: 4, rx: 4.2, ry: 2.0, c: 0x2b0a0a, al: 0.62 },
+                { ox: -11, oy: -1, rx: 3.2, ry: 1.6, c: 0x220707, al: 0.6 },
+                { ox: 14, oy: 2, rx: 2.8, ry: 1.4, c: 0x1e0606, al: 0.58 },
+                { ox: -3, oy: 7, rx: 3.0, ry: 1.5, c: 0x290909, al: 0.62 },
+                { ox: 6, oy: 8, rx: 2.1, ry: 1.1, c: 0x210707, al: 0.54 },
+                { ox: -15, oy: 4, rx: 1.8, ry: 0.9, c: 0x240808, al: 0.5 },
+                { ox: 18, oy: 6, rx: 1.5, ry: 0.8, c: 0x1c0606, al: 0.48 }
+              ];
+              const rotSin = Math.sin(seed * 0.4);
+              const rotCos = Math.cos(seed * 0.4);
+              for (const sp of splatters) {
+                const rxPos = (sp.ox * rotCos - sp.oy * rotSin) * bloodPoolScale;
+                const ryPos = (sp.ox * rotSin * 0.35 + sp.oy * rotCos) * bloodPoolScale;
                 shadowGfx
                   .ellipse(
-                    groundScrX + rx,
-                    groundScrY + 2 + ry,
-                    (7.5 - k * 1.0) * bloodPoolScale,
-                    (3.8 - k * 0.5) * bloodPoolScale
+                    groundScrX + rxPos,
+                    baseY + ryPos,
+                    sp.rx * bloodPoolScale,
+                    sp.ry * bloodPoolScale
                   )
-                  .fill({ color: k % 2 === 0 ? 0x8c0f0f : 0x5c0606, alpha: 0.8 * bloodPoolScale });
+                  .fill({ color: sp.c, alpha: sp.al * bloodPoolScale });
               }
-              // Soft dark contact shadow directly under the fallen body so it sits solidly on the pool
-              shadowGfx
-                .ellipse(groundScrX, groundScrY + 1, 22 * bloodPoolScale, 9 * bloodPoolScale)
-                .fill({ color: 0x0a0202, alpha: 0.42 * bloodPoolScale });
             } else {
               const motionForShadow = this.actorVisualMotion.get(actor.id);
               const shadowBlend = motionForShadow ? motionForShadow.locomotionBlend : 0;
@@ -7241,6 +7320,24 @@ export class IsoSceneView {
           this.lightingOverlayGraphics
             .ellipse(scrP.x + drift, scrP.y, p.size * expand, p.size * expand * 0.65)
             .fill({ color: p.color, alpha: smokeAlpha });
+        } else if (p.kind === 'blood') {
+          // Motion-stretched dark oxblood droplet along its real 3D ballistic trajectory
+          const fade = Math.max(0, 1 - lifeRatio * lifeRatio);
+          const prevRot = toRotatedContinuous(p.x - p.vx * 0.036, p.y - p.vy * 0.036, mapW, mapH, this.rotation);
+          const prevScr = gridToScreen(prevRot.rx, prevRot.ry, p.z - p.vz * 0.036);
+          this.lightingOverlayGraphics
+            .moveTo(prevScr.x, prevScr.y)
+            .lineTo(scrP.x, scrP.y)
+            .stroke({ color: p.color, width: Math.max(1.1, p.size * 0.9), alpha: fade * 0.84 })
+            .circle(scrP.x, scrP.y, p.size * 0.68)
+            .fill({ color: p.color, alpha: fade * 0.92 });
+        } else if (p.kind === 'blood_mist') {
+          // Subtle expanding dark oxblood aerosol mist at impact site
+          const expand = 0.65 + lifeRatio * 1.45;
+          const mistAlpha = (1 - lifeRatio) * (1 - lifeRatio) * 0.34;
+          this.lightingOverlayGraphics
+            .circle(scrP.x, scrP.y, p.size * expand)
+            .fill({ color: p.color, alpha: mistAlpha });
         } else if (p.kind === 'moth') {
           const flutter = 0.65 + 0.35 * Math.abs(Math.sin((p.phase ?? 0) + p.life * 14));
           this.lightingOverlayGraphics
@@ -7333,21 +7430,34 @@ export class IsoSceneView {
           .lineTo(tipX, tipY)
           .stroke({ color: 0xffffff, width: 1.9 * wScale * (1 - progress * 0.35), alpha: alpha * 0.95 });
       } else if (style === 'claw') {
-        // Triple beast claw rakes across target
+        // Subtle 3-claw diagonal rake directly across target torso (no loop-back zigzag!)
         const dx = scrEnd.x - scrStart.x;
         const dy = scrEnd.y - scrStart.y;
         const len = Math.hypot(dx, dy) || 1;
-        const nx = -dy / len;
-        const ny = dx / len;
-        const midX = (scrStart.x + scrEnd.x) * 0.5;
-        const midY = (scrStart.y + scrEnd.y) * 0.5 - 20;
-        for (const offset of [-6, 0, 6]) {
+        const ux = dx / len;
+        const uy = dy / len;
+        const nx = -uy;
+        const ny = ux;
+        const sweep = Math.min(1, progress * 1.5);
+        const cx = scrEnd.x;
+        const cy = scrEnd.y - 22;
+        for (const offset of [-5, 0, 5]) {
           const ox = nx * offset;
           const oy = ny * offset;
+          const sx = cx - ux * 11 + ox;
+          const sy = cy - uy * 11 - 5 + oy;
+          const ex = sx + (ux * 22 + nx * 3) * sweep;
+          const ey = sy + (uy * 22 + 9) * sweep;
+          const ctrlX = (sx + ex) * 0.5 + nx * 3;
+          const ctrlY = (sy + ey) * 0.5 - 3;
           slashGfx
-            .moveTo(scrEnd.x - (dx / len) * 14 + ox, scrEnd.y - 24 - (dy / len) * 14 + oy)
-            .quadraticCurveTo(midX + ox, midY + oy, scrEnd.x + (dx / len) * 12 + ox, scrEnd.y - 12 + (dy / len) * 12 + oy)
-            .stroke({ color: arc.color, width: 2.6 * wScale * (1 - progress * 0.35), alpha });
+            .moveTo(sx, sy)
+            .quadraticCurveTo(ctrlX, ctrlY, ex, ey)
+            .stroke({
+              color: arc.color,
+              width: 1.6 * wScale * (1 - progress * 0.45),
+              alpha: alpha * 0.62
+            });
         }
       } else {
         const midX = (scrStart.x + scrEnd.x) * 0.5;
