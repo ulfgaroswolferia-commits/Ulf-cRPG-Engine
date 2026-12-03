@@ -8,14 +8,46 @@ export interface CustomActorLookup {
   mainHand?: string;
 }
 
+export type SpriteSheet3DClipRole = 'idle' | 'walk' | 'run' | 'attack' | 'hit' | 'death';
+
+export interface SpriteSheet3DClipSpec {
+  albedoUrl: string;
+  normalUrl?: string;
+  fps: number;
+  loop: boolean;
+  frames: number;
+  frameW: number;
+  frameH: number;
+  columns: number;
+  rowsPerDirection: number;
+  /** Direction indices present in the sheet (typically [0,1,2,3,4,5,6,7]). */
+  directions: readonly number[];
+}
+
+export interface SpriteSheet3DActorSpec {
+  /** Base scale multiplier applied to each frameW×frameH cell (e.g. 0.7083 for 68px wolf in 256px frame). */
+  frameScale: number;
+  anchorX: number;
+  anchorY: number;
+  /** Optional per-Blender-direction (0..7) vertical foot/paw grounding override for pixel-exact contact. */
+  anchorYByDir?: readonly number[];
+  /** World-space tiles traveled per full walk animation cycle (prevents foot-sliding). */
+  walkTilesPerCycle?: number;
+  /** World-space tiles traveled per full run/gallop animation cycle (prevents foot-sliding). */
+  runTilesPerCycle?: number;
+  clips: Partial<Record<SpriteSheet3DClipRole, SpriteSheet3DClipSpec>>;
+}
+
 export interface CustomActorSpriteSpec {
   id?: string;
   idPrefix?: string;
   matcher?: (actor: CustomActorLookup) => boolean;
-  /** Front 3/4 view sprite URL (used for S, SE, SW, E, W). */
+  /** Front 3/4 view sprite URL (used for S, SE, SW, E, W, or as fallback while 3D sheets load). */
   frontUrl: string;
   /** Optional back 3/4 view sprite URL (used for N, NE, NW). Falls back to frontUrl if omitted. */
   backUrl?: string;
+  /** Optional native 8-directional Blender 3D multi-clip sprite sheet + true normal maps. */
+  spriteSheet3D?: SpriteSheet3DActorSpec;
   /** Horizontal anchor (0..1), defaults to 0.5. */
   anchorX?: number;
   /** Vertical anchor (0..1) at feet, defaults to 0.88. */
@@ -81,6 +113,15 @@ export function resolveCustomActorSprite(actor: CustomActorLookup): CustomActorS
  * - 6 (W):  Up-Left    -> back,  facing LEFT
  * - 7 (NW): Up         -> back,  neutral/last horizontal facing
  */
+/**
+ * Maps an engine rotated isometric Direction8 (0=N/Up-Right, 1=NE/Right, 2=E/Down-Right,
+ * 3=SE/Down, 4=S/Down-Left, 5=SW/Left, 6=W/Up-Left, 7=NW/Up) to the Blender 8-direction
+ * turntable index (0=Right, 1=Down-Right, 2=Down, 3=Down-Left, 4=Left, 5=Up-Left, 6=Up, 7=Up-Right).
+ */
+export function mapIsoDirection8ToBlenderDir(rotDir: Direction8): number {
+  return ((rotDir + 7) % 8 + 8) % 8;
+}
+
 export function resolveActorSpriteOrientation(
   rotDir: Direction8,
   defaultFacing: 'left' | 'right' = 'right',

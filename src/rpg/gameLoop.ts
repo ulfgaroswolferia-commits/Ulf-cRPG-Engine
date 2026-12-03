@@ -1,4 +1,8 @@
 import { generateRandomCharacterRecipe } from '../assets/characterBakery';
+import {
+  resolveCustomActorSprite,
+  type SpriteSheet3DClipRole
+} from '../assets/customActorSpriteRegistry';
 import { CombatAudioEngine } from '../audio/combatAudio';
 import { computeFieldOfView, FovGridState } from '../core/fov';
 import { Direction8, WorldGridPoint } from '../core/mapRotation';
@@ -2570,14 +2574,16 @@ export class CrpgGameState {
       );
     }
 
-    // Trigger visual animation timers
-    this.player.attackAnimTimer = 0.22;
-    this.player.attackAnimMaxTimer = 0.22;
+    // Trigger visual animation timers (native 3D models use full Blender clip duration @ native FPS)
+    const playerAttackDur = this.resolveCombatClipDuration(this.player, 'attack', 0.22);
+    this.player.attackAnimTimer = playerAttackDur;
+    this.player.attackAnimMaxTimer = playerAttackDur;
     this.player.attackTargetX = enemy.x;
     this.player.attackTargetY = enemy.y;
 
-    enemy.hitRecoilTimer = 0.18;
-    enemy.hitRecoilMaxTimer = 0.18;
+    const enemyHitDur = this.resolveCombatClipDuration(enemy, 'hit', 0.18);
+    enemy.hitRecoilTimer = enemyHitDur;
+    enemy.hitRecoilMaxTimer = enemyHitDur;
     enemy.hitFromX = this.player.x;
     enemy.hitFromY = this.player.y;
     if (outcome.hit) {
@@ -2851,12 +2857,14 @@ export class CrpgGameState {
       `${def.icon} [${def.name}] ${critical ? 'KRYTYK! ' : ''}Zadano ${damageDealt} obr. ${dative(enemy.recipe.name)}${statusText}.`
     );
 
-    this.player.attackAnimTimer = 0.22;
-    this.player.attackAnimMaxTimer = 0.22;
+    const playerSkillAttackDur = this.resolveCombatClipDuration(this.player, 'attack', 0.22);
+    this.player.attackAnimTimer = playerSkillAttackDur;
+    this.player.attackAnimMaxTimer = playerSkillAttackDur;
     this.player.attackTargetX = enemy.x;
     this.player.attackTargetY = enemy.y;
-    enemy.hitRecoilTimer = 0.18;
-    enemy.hitRecoilMaxTimer = 0.18;
+    const enemySkillHitDur = this.resolveCombatClipDuration(enemy, 'hit', 0.18);
+    enemy.hitRecoilTimer = enemySkillHitDur;
+    enemy.hitRecoilMaxTimer = enemySkillHitDur;
     enemy.hitFromX = this.player.x;
     enemy.hitFromY = this.player.y;
     enemy.damageFlashTimer = 0.2;
@@ -3347,14 +3355,16 @@ export class CrpgGameState {
       );
     }
 
-    // Visual combat feedback on enemy attack
-    enemy.attackAnimTimer = 0.22;
-    enemy.attackAnimMaxTimer = 0.22;
+    // Visual combat feedback on enemy attack (native 3D models play full clip @ native FPS)
+    const enemyAttackDur = this.resolveCombatClipDuration(enemy, 'attack', 0.22);
+    enemy.attackAnimTimer = enemyAttackDur;
+    enemy.attackAnimMaxTimer = enemyAttackDur;
     enemy.attackTargetX = this.player.x;
     enemy.attackTargetY = this.player.y;
 
-    this.player.hitRecoilTimer = 0.18;
-    this.player.hitRecoilMaxTimer = 0.18;
+    const playerHitDur = this.resolveCombatClipDuration(this.player, 'hit', 0.18);
+    this.player.hitRecoilTimer = playerHitDur;
+    this.player.hitRecoilMaxTimer = playerHitDur;
     this.player.hitFromX = enemy.x;
     this.player.hitFromY = enemy.y;
     if (out.hit) {
@@ -3641,8 +3651,9 @@ export class CrpgGameState {
           this.player.tileX - opp.tileX,
           this.player.tileY - opp.tileY
         );
-        opp.attackAnimTimer = 0.28;
-        opp.attackAnimMaxTimer = 0.28;
+        const oppAttackDur = this.resolveCombatClipDuration(opp, 'attack', 0.28);
+        opp.attackAnimTimer = oppAttackDur;
+        opp.attackAnimMaxTimer = oppAttackDur;
         opp.attackTargetX = this.player.x;
         opp.attackTargetY = this.player.y;
         this.triggerCombatAttackResolved({
@@ -4727,8 +4738,40 @@ export class CrpgGameState {
           npc.patrolWaitTimer = routine.waitSeconds;
         }
       }
-      this.updateActorMovement(npc, dtSeconds, routine.moveSpeed, false);
+      const npcSpec = resolveCustomActorSprite({
+        id: npc.id,
+        name: npc.recipe?.name,
+        title: npc.recipe?.title,
+        isPlayer: false,
+        mainHand: npc.recipe?.equipment?.mainHand ?? undefined
+      });
+      const wantsGallop = /galop|bieg|run/i.test(`${npc.id} ${npc.recipe?.name ?? ''}`);
+      const patrolSpeed = wantsGallop
+        ? Math.max(routine.moveSpeed, 3.75)
+        : npcSpec?.spriteSheet3D?.walkTilesPerCycle && npcSpec.spriteSheet3D.walkTilesPerCycle < 0.75
+          ? routine.moveSpeed * 0.68
+          : routine.moveSpeed;
+      this.updateActorMovement(npc, dtSeconds, patrolSpeed, false);
     }
+  }
+
+  private resolveCombatClipDuration(
+    actor: ActorEntity,
+    role: SpriteSheet3DClipRole,
+    fallbackSec: number
+  ): number {
+    const spec = resolveCustomActorSprite({
+      id: actor.id,
+      name: actor.recipe?.name,
+      title: actor.recipe?.title,
+      isPlayer: actor.id === this.player.id,
+      mainHand: actor.recipe?.equipment?.mainHand ?? undefined
+    });
+    const clip = spec?.spriteSheet3D?.clips[role];
+    if (clip && clip.frames > 0 && clip.fps > 0) {
+      return Math.max(fallbackSec, clip.frames / clip.fps);
+    }
+    return fallbackSec;
   }
 
   private updateActorMovement(

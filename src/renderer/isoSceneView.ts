@@ -28,10 +28,13 @@ import {
 } from '../assets/proceduralForge';
 import {
   clearCustomActorSprites,
+  mapIsoDirection8ToBlenderDir,
   registerCustomActorSprite,
   resolveActorSpriteOrientation,
   resolveCustomActorSprite,
-  type CustomActorSpriteSpec
+  type CustomActorSpriteSpec,
+  type SpriteSheet3DClipRole,
+  type SpriteSheet3DClipSpec
 } from '../assets/customActorSpriteRegistry';
 import {
   getCustomTerrainBuffer,
@@ -1104,6 +1107,18 @@ export class IsoSceneView {
     }
   >();
   private readonly customActorLoadingUrls = new Set<string>();
+  private readonly spriteSheet3DClipCache = new Map<
+    string,
+    {
+      albedoBase: Texture;
+      normalBase: Texture | null;
+      albedoFrames: Texture[][];
+      normalFrames: Texture[][] | null;
+    }
+  >();
+  private readonly spriteSheet3DLoadingKeys = new Set<string>();
+  private readonly actorTotalDist = new Map<string, number>();
+  private readonly actorVisualDir3D = new Map<string, { dir: Direction8; stepCooldown: number }>();
   private readonly customTerrainLoading = new Set<TileTerrainType>();
   public explorationAttackMode = false;
   public hitStopTimer = 0;
@@ -2462,6 +2477,68 @@ export class IsoSceneView {
     img.src = url;
   }
 
+  private loadSpriteSheet3DClip(cacheKey: string, clip: SpriteSheet3DClipSpec): void {
+    if (this.spriteSheet3DClipCache.has(cacheKey) || this.spriteSheet3DLoadingKeys.has(cacheKey)) {
+      return;
+    }
+    if (typeof Image === 'undefined') return;
+    this.spriteSheet3DLoadingKeys.add(cacheKey);
+
+    const sliceSheet = (baseTex: Texture): Texture[][] => {
+      const dirs: Texture[][] = [];
+      const dirCount = Math.max(1, clip.directions.length);
+      for (let d = 0; d < dirCount; d++) {
+        const frames: Texture[] = [];
+        for (let f = 0; f < clip.frames; f++) {
+          const row = d * clip.rowsPerDirection + Math.floor(f / clip.columns);
+          const col = f % clip.columns;
+          const rect = new Rectangle(col * clip.frameW, row * clip.frameH, clip.frameW, clip.frameH);
+          frames.push(new Texture({ source: baseTex.source, frame: rect }));
+        }
+        dirs.push(frames);
+      }
+      return dirs;
+    };
+
+    const loadImg = (url: string): Promise<HTMLImageElement> =>
+      new Promise((resolve, reject) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error(`Failed to load 3D sprite sheet: ${url}`));
+        img.src = url;
+      });
+
+    void loadImg(clip.albedoUrl)
+      .then(async (albedoImg) => {
+        const albedoBase = Texture.from(albedoImg);
+        const albedoFrames = sliceSheet(albedoBase);
+        let normalBase: Texture | null = null;
+        let normalFrames: Texture[][] | null = null;
+        if (clip.normalUrl) {
+          try {
+            const normalImg = await loadImg(clip.normalUrl);
+            normalBase = Texture.from(normalImg);
+            normalFrames = sliceSheet(normalBase);
+          } catch {
+            // Optional normal map failed; albedo still renders cleanly
+          }
+        }
+        this.spriteSheet3DClipCache.set(cacheKey, {
+          albedoBase,
+          normalBase,
+          albedoFrames,
+          normalFrames
+        });
+      })
+      .catch(() => {
+        // Ignore transient load failure
+      })
+      .finally(() => {
+        this.spriteSheet3DLoadingKeys.delete(cacheKey);
+      });
+  }
+
   private getCustomActorTexturePair(
     actor: ActorEntity,
     rotDir: Direction8,
@@ -2472,8 +2549,9 @@ export class IsoSceneView {
       | { kind: 'attackWindup' }
       | { kind: 'attackStrike' }
       | { kind: 'attackFollowThrough' }
-      | { kind: 'hitRecoil' }
-  ): { pair: DualPbrTexturePair; mirrorX: boolean } | null {
+      | { kind: 'hitRecoil' },
+    isDead = false
+  ): { pair: DualPbrTexturePair; mirrorX: boolean; texScale?: number; isNative3D?: boolean } | null {
     const spec = resolveCustomActorSprite({
       id: actor.id,
       name: actor.recipe?.name,
@@ -2482,6 +2560,114 @@ export class IsoSceneView {
       mainHand: actor.recipe?.equipment?.mainHand ?? undefined
     });
     if (!spec) return null;
+
+    if (spec.spriteSheet3D) {
+      const sheetSpec = spec.spriteSheet3D;
+      const isMovingNow = Boolean(actor.isMoving && actor.path && actor.path.length > 0);
+      const wantsRun =
+        isMovingNow &&
+        (Boolean(actor.combat?.isHostile) ||
+          this.game.combatState.active ||
+          /galop|bieg|run/i.test(`${actor.id} ${actor.recipe?.name ?? ''}`));
+
+      let desiredRole: SpriteSheet3DClipRole = 'idle';
+      if (isDead) {
+        desiredRole = 'death';
+      } else if (actor.hitRecoilTimer && actor.hitRecoilTimer > 0) {
+        desiredRole = 'hit';
+      } else if (actor.attackAnimTimer && actor.attackAnimTimer > 0) {
+        desiredRole = 'attack';
+      } else if (wantsRun && sheetSpec.clips.run) {
+        desiredRole = 'run';
+      } else if (isMovingNow) {
+        desiredRole = 'walk';
+      }
+
+      const clip =
+        sheetSpec.clips[desiredRole] ??
+        sheetSpec.clips.walk ??
+        sheetSpec.clips.idle;
+
+      // Kick off preloading for all configured clips on first sight so transitions are instant
+      for (const roleClip of Object.values(sheetSpec.clips)) {
+        if (roleClip) {
+          this.loadSpriteSheet3DClip(roleClip.albedoUrl, roleClip);
+        }
+      }
+
+      if (clip) {
+        const loadedClip = this.spriteSheet3DClipCache.get(clip.albedoUrl);
+        if (loadedClip && loadedClip.albedoFrames.length > 0) {
+          const smoothVisDir =
+            desiredRole !== 'death' && !this.reducedMotion
+              ? this.actorVisualDir3D.get(actor.id)?.dir
+              : undefined;
+          const effectiveRotDir =
+            smoothVisDir !== undefined ? rotateDirection8(smoothVisDir, this.rotation) : rotDir;
+          let blenderDir = mapIsoDirection8ToBlenderDir(effectiveRotDir);
+          if (desiredRole === 'death') {
+            // Snap straight-on (front/back) death poses to clear side-profile angles
+            // so defeated beasts are always unmistakably lying on their side ("od boku")
+            if (blenderDir === 2) blenderDir = 1;
+            else if (blenderDir === 3) blenderDir = 4;
+            else if (blenderDir === 6) blenderDir = 5;
+            else if (blenderDir === 7) blenderDir = 0;
+          }
+          const dirIdx = Math.min(loadedClip.albedoFrames.length - 1, Math.max(0, blenderDir));
+          const dirFrames = loadedClip.albedoFrames[dirIdx];
+          const frameCount = Math.max(1, dirFrames.length);
+          let frameIdx = 0;
+
+          if (desiredRole === 'death') {
+            if (actor.isFallenCorpse) {
+              frameIdx = frameCount - 1;
+            } else {
+              const deathDur = Math.max(DEATH_COLLAPSE_DURATION_SEC, frameCount / Math.max(1, clip.fps));
+              const collapseElapsed = this.deathCollapseTimers.get(actor.id) ?? deathDur;
+              const t = Math.min(1, Math.max(0, collapseElapsed / deathDur));
+              frameIdx = Math.min(frameCount - 1, Math.floor(t * (frameCount - 1)));
+            }
+          } else if (desiredRole === 'hit' && actor.hitRecoilTimer && actor.hitRecoilTimer > 0) {
+            const maxT = actor.hitRecoilMaxTimer || 0.5;
+            const progress = Math.min(1, Math.max(0, 1 - actor.hitRecoilTimer / maxT));
+            frameIdx = Math.min(frameCount - 1, Math.floor(progress * frameCount));
+          } else if (desiredRole === 'attack' && actor.attackAnimTimer && actor.attackAnimTimer > 0) {
+            const maxT = actor.attackAnimMaxTimer || 0.833;
+            const progress = Math.min(1, Math.max(0, 1 - actor.attackAnimTimer / maxT));
+            frameIdx = Math.min(frameCount - 1, Math.floor(progress * frameCount));
+          } else if (desiredRole === 'walk' || desiredRole === 'run') {
+            // Distance-locked 3D gait phase: eliminates foot-sliding / ice-skating at any move speed!
+            const totalDist = this.actorTotalDist.get(actor.id) ?? 0;
+            const tilesPerCycle =
+              desiredRole === 'run'
+                ? (sheetSpec.runTilesPerCycle ?? 1.82)
+                : (sheetSpec.walkTilesPerCycle ?? 0.68);
+            const phase = (totalDist / tilesPerCycle) % 1;
+            frameIdx = ((Math.floor(phase * frameCount) % frameCount) + frameCount) % frameCount;
+          } else {
+            const seedOffset = (actor.id.charCodeAt(actor.id.length - 1) || 0) * 0.29;
+            frameIdx =
+              ((Math.floor((this.elapsedSeconds + seedOffset) * clip.fps) % frameCount) + frameCount) %
+              frameCount;
+          }
+
+          const albedo = dirFrames[frameIdx];
+          const normalMat = loadedClip.normalFrames?.[dirIdx]?.[frameIdx] ?? albedo;
+          const dirAnchorY = sheetSpec.anchorYByDir?.[dirIdx] ?? sheetSpec.anchorY;
+          return {
+            pair: {
+              albedo,
+              normalMat,
+              anchorX: sheetSpec.anchorX,
+              anchorY: dirAnchorY
+            },
+            mirrorX: false,
+            texScale: sheetSpec.frameScale,
+            isNative3D: true
+          };
+        }
+      }
+    }
     const prevMotion = this.actorVisualMotion.get(actor.id);
     const fallbackMirrorX = prevMotion
       ? (spec.defaultFacing ?? 'right') === 'right'
@@ -2716,6 +2902,20 @@ export class IsoSceneView {
     }
     this.customActorImageCache.clear();
     this.customActorLoadingUrls.clear();
+    for (const clip of this.spriteSheet3DClipCache.values()) {
+      for (const dir of clip.albedoFrames) {
+        for (const t of dir) t.destroy(false);
+      }
+      if (clip.normalFrames) {
+        for (const dir of clip.normalFrames) {
+          for (const t of dir) t.destroy(false);
+        }
+      }
+      clip.albedoBase.destroy(true);
+      clip.normalBase?.destroy(true);
+    }
+    this.spriteSheet3DClipCache.clear();
+    this.spriteSheet3DLoadingKeys.clear();
     this.customTerrainLoading.clear();
     const prevStatic = this.floorStaticLayer.removeChildren();
     for (const ch of prevStatic) ch.destroy();
@@ -2743,6 +2943,8 @@ export class IsoSceneView {
     this.combatFocusActorId = null;
     this.knownOpenChestIds.clear();
     this.deathCollapseTimers.clear();
+    this.actorTotalDist.clear();
+    this.actorVisualDir3D.clear();
     this.dodgeTimers.clear();
     this.lastActorPos.clear();
     this.cachedCombatReachKey = '';
@@ -4163,23 +4365,39 @@ export class IsoSceneView {
       this.statusParticleTimer = 0;
     }
 
+    const MAX_DEATH_TIMER_SEC = Math.max(DEATH_COLLAPSE_DURATION_SEC, 1.0);
     for (const actor of allActors) {
       const isDead = Boolean((actor.combat && !actor.combat.isAlive) || actor.isFallenCorpse);
       if (isDead) {
         if (actor.isFallenCorpse) {
-          this.deathCollapseTimers.set(actor.id, DEATH_COLLAPSE_DURATION_SEC);
+          this.deathCollapseTimers.set(actor.id, MAX_DEATH_TIMER_SEC);
         } else {
           const cur = this.deathCollapseTimers.get(actor.id) ?? 0;
-          if (cur < DEATH_COLLAPSE_DURATION_SEC) {
+          if (cur < MAX_DEATH_TIMER_SEC) {
             this.deathCollapseTimers.set(
               actor.id,
-              Math.min(DEATH_COLLAPSE_DURATION_SEC, cur + dt)
+              Math.min(MAX_DEATH_TIMER_SEC, cur + dt)
             );
           }
         }
         continue;
       } else if (this.deathCollapseTimers.has(actor.id)) {
         this.deathCollapseTimers.delete(actor.id);
+      }
+
+      const visDir = this.actorVisualDir3D.get(actor.id);
+      if (!visDir) {
+        this.actorVisualDir3D.set(actor.id, { dir: actor.direction, stepCooldown: 0 });
+      } else if (visDir.dir !== actor.direction) {
+        visDir.stepCooldown -= dt;
+        if (visDir.stepCooldown <= 0) {
+          const diff = ((actor.direction - visDir.dir + 12) % 8) - 4;
+          const step = diff >= 0 ? 1 : -1;
+          visDir.dir = (((visDir.dir + step) % 8) + 8) % 8 as Direction8;
+          visDir.stepCooldown = 0.045;
+        }
+      } else {
+        visDir.stepCooldown = 0;
       }
 
       const prev = this.lastActorPos.get(actor.id);
@@ -4189,6 +4407,9 @@ export class IsoSceneView {
         const moved = Math.hypot(actor.x - prev.x, actor.y - prev.y);
         prev.x = actor.x;
         prev.y = actor.y;
+        if (moved > 0.0005 && moved < 2.5) {
+          this.actorTotalDist.set(actor.id, (this.actorTotalDist.get(actor.id) ?? 0) + moved);
+        }
         const moveArchetype = resolveActorMotionArchetype(actor.id, actor.recipe.name, {
           isBossOrElite: actor.combat?.difficulty === 'very_hard',
           title: actor.recipe.title
@@ -4344,15 +4565,15 @@ export class IsoSceneView {
     scale = 1.0
   ): void {
     this.groundDecals.push({
-      x: worldX + (Math.random() - 0.5) * 0.35,
-      y: worldY + (Math.random() - 0.5) * 0.35,
+      x: worldX + (Math.random() - 0.5) * 0.42,
+      y: worldY + (Math.random() - 0.5) * 0.42,
       z: worldZ,
       kind,
-      radius: (10 + Math.random() * 5) * scale,
-      alpha: kind === 'ash' ? 0.34 : 0.42 + Math.random() * 0.14,
+      radius: (kind === 'blood' ? 14 + Math.random() * 8 : 10 + Math.random() * 5) * scale,
+      alpha: kind === 'ash' ? 0.34 : kind === 'blood' ? 0.68 + Math.random() * 0.18 : 0.48 + Math.random() * 0.14,
       seed: Math.random() * 100
     });
-    if (this.groundDecals.length > 45) {
+    if (this.groundDecals.length > 65) {
       this.groundDecals.shift();
     }
   }
@@ -4443,27 +4664,27 @@ export class IsoSceneView {
     isCritical: boolean,
     isArmored: boolean
   ): void {
-    const bloodColors = [0xb71c1c, 0xc62828, 0xd32f2f, 0x8e0000];
+    const bloodColors = [0xdc1c1c, 0xb71212, 0x990a0a, 0x7a0505, 0xef2b2b];
     const sparkColors = [0xffea00, 0xffd600, 0xff9100, 0xffffff];
 
-    const count = isCritical ? 18 : 10;
+    const count = isCritical ? 38 : 24;
     for (let i = 0; i < count; i++) {
       const angle = Math.random() * Math.PI * 2;
-      const speed = 0.8 + Math.random() * 1.8;
-      const isSpark = isArmored && Math.random() < 0.65;
+      const speed = (isCritical ? 1.2 : 0.9) + Math.random() * 2.4;
+      const isSpark = isArmored && Math.random() < 0.45;
       this.particles.push({
-        x: worldX + (Math.random() - 0.5) * 0.25,
-        y: worldY + (Math.random() - 0.5) * 0.25,
-        z: worldZ + (Math.random() - 0.5) * 0.3,
+        x: worldX + (Math.random() - 0.5) * 0.32,
+        y: worldY + (Math.random() - 0.5) * 0.32,
+        z: worldZ + (Math.random() - 0.5) * 0.32,
         vx: Math.cos(angle) * speed,
         vy: Math.sin(angle) * speed,
-        vz: (isSpark ? 1.2 : 0.4) + Math.random() * 0.8,
+        vz: (isSpark ? 1.4 : 0.75) + Math.random() * 1.15,
         life: 0,
-        maxLife: isSpark ? 0.35 + Math.random() * 0.3 : 0.65 + Math.random() * 0.5,
+        maxLife: isSpark ? 0.38 + Math.random() * 0.28 : 0.75 + Math.random() * 0.55,
         color: isSpark
           ? sparkColors[Math.floor(Math.random() * sparkColors.length)]
           : bloodColors[Math.floor(Math.random() * bloodColors.length)],
-        size: isSpark ? 1.8 + Math.random() * 1.2 : 2.5 + Math.random() * 2.0
+        size: isSpark ? 2.0 + Math.random() * 1.3 : 3.2 + Math.random() * 2.8
       });
     }
   }
@@ -4652,30 +4873,30 @@ export class IsoSceneView {
       for (const d of this.groundDecals) {
         const rotD = toRotatedContinuous(d.x, d.y, mapW, mapH, this.rotation);
         const scrD = gridToScreen(rotD.rx, rotD.ry, d.z);
-        const outerCol = d.kind === 'ichor' ? 0x244225 : d.kind === 'ash' ? 0x8ca4ba : 0x5b1111;
-        const innerCol = d.kind === 'ichor' ? 0x162b17 : d.kind === 'ash' ? 0x5b6f82 : 0x3a0a0a;
+        const outerCol = d.kind === 'ichor' ? 0x244225 : d.kind === 'ash' ? 0x8ca4ba : 0x820c0c;
+        const innerCol = d.kind === 'ichor' ? 0x162b17 : d.kind === 'ash' ? 0x5b6f82 : 0x4a0505;
         decalGfx
-          .ellipse(scrD.x, scrD.y, d.radius, d.radius * 0.5)
-          .fill({ color: outerCol, alpha: d.alpha * 0.72 })
+          .ellipse(scrD.x, scrD.y, d.radius, d.radius * 0.52)
+          .fill({ color: outerCol, alpha: d.alpha * 0.82 })
           .ellipse(
             scrD.x + Math.sin(d.seed) * d.radius * 0.25,
             scrD.y + Math.cos(d.seed) * d.radius * 0.12,
-            d.radius * 0.62,
-            d.radius * 0.31
+            d.radius * 0.64,
+            d.radius * 0.32
           )
-          .fill({ color: innerCol, alpha: d.alpha * 0.85 });
-        // 2 organic satellite droplets
-        for (let k = 1; k <= 2; k++) {
-          const ang = d.seed * 1.7 + k * 2.3;
-          const dist = d.radius * (0.78 + k * 0.22);
+          .fill({ color: innerCol, alpha: d.alpha * 0.92 });
+        // 4 organic satellite droplets
+        for (let k = 1; k <= 4; k++) {
+          const ang = d.seed * 1.7 + k * 1.65;
+          const dist = d.radius * (0.72 + k * 0.2);
           decalGfx
             .ellipse(
               scrD.x + Math.cos(ang) * dist,
               scrD.y + Math.sin(ang) * dist * 0.5,
-              d.radius * 0.24,
-              d.radius * 0.12
+              d.radius * (0.28 - k * 0.03),
+              d.radius * (0.14 - k * 0.015)
             )
-            .fill({ color: outerCol, alpha: d.alpha * 0.68 });
+            .fill({ color: outerCol, alpha: d.alpha * 0.78 });
         }
       }
     }
@@ -6103,8 +6324,9 @@ export class IsoSceneView {
                 Math.floor((this.elapsedSeconds + idleSeed) * idleFps) % IDLE_ALIVE_FRAME_COUNT
             };
           }
-          const customActor = this.getCustomActorTexturePair(actor, rotDir, archetype, customPose);
+          const customActor = this.getCustomActorTexturePair(actor, rotDir, archetype, customPose, isDead);
           const isPainterly = Boolean(customActor);
+          const isNative3D = Boolean(customActor?.isNative3D);
           const facingSign = customActor
             ? customActor.mirrorX
               ? -1
@@ -6133,13 +6355,57 @@ export class IsoSceneView {
           if (isDead) {
             const collapseElapsed = this.deathCollapseTimers.get(actor.id) ?? DEATH_COLLAPSE_DURATION_SEC;
             const collapsePose = computeDeathCollapsePose(
-              collapseElapsed / DEATH_COLLAPSE_DURATION_SEC,
+              Math.min(1, collapseElapsed / DEATH_COLLAPSE_DURATION_SEC),
               this.reducedMotion
             );
-            actorScrY += collapsePose.offsetY;
-            actorScaleY = collapsePose.scaleY;
-            actorRotation = collapsePose.rotation;
+            if (!isNative3D) {
+              actorScrY += collapsePose.offsetY;
+              actorScaleY = collapsePose.scaleY;
+              actorRotation = collapsePose.rotation;
+            }
             bloodPoolScale = collapsePose.bloodPoolScale;
+          } else if (isNative3D) {
+            // Native 3D sprite-sheet actors already have real skeletal breathing/walk/attack/recoil;
+            // apply only subtle world-space lunge/knockback translation (zero 2D squash/skew/rotation!)
+            if (actor.attackAnimTimer && actor.attackAnimTimer > 0) {
+              const maxT = actor.attackAnimMaxTimer || 0.833;
+              const progress = 1 - Math.max(0, actor.attackAnimTimer) / maxT;
+              const lunge = computeAttackLungeTransform(progress, this.reducedMotion);
+              // Native 3D clip already includes ~20px physical pounce; add a subtle 8px world-space bridge
+              const lungeDist = lunge.distFactor * 8;
+              const targetWorldX = actor.attackTargetX ?? actor.x;
+              const targetWorldY = actor.attackTargetY ?? actor.y;
+              const rotTarget = toRotatedContinuous(targetWorldX, targetWorldY, mapW, mapH, this.rotation);
+              const scrTarget = gridToScreen(rotTarget.rx, rotTarget.ry, actor.z);
+              const dx = scrTarget.x - scr.x;
+              const dy = scrTarget.y - scr.y;
+              const len = Math.hypot(dx, dy) || 1;
+              const offX = (dx / len) * lungeDist;
+              const offY = (dy / len) * lungeDist;
+              actorScrX += offX;
+              actorScrY += offY;
+              groundScrX += offX;
+              groundScrY += offY;
+            }
+            if (actor.hitRecoilTimer && actor.hitRecoilTimer > 0) {
+              const maxT = actor.hitRecoilMaxTimer || 0.5;
+              const progress = 1 - Math.max(0, actor.hitRecoilTimer) / maxT;
+              const recoil = computeHitRecoilTransform(progress, this.reducedMotion);
+              const recoilDist = recoil.distFactor * 7;
+              const fromWorldX = actor.hitFromX ?? actor.x;
+              const fromWorldY = actor.hitFromY ?? actor.y;
+              const rotFrom = toRotatedContinuous(fromWorldX, fromWorldY, mapW, mapH, this.rotation);
+              const scrFrom = gridToScreen(rotFrom.rx, rotFrom.ry, actor.z);
+              const rx = scr.x - scrFrom.x;
+              const ry = scr.y - scrFrom.y;
+              const rlen = Math.hypot(rx, ry) || 1;
+              const offX = (rx / rlen) * recoilDist;
+              const offY = (ry / rlen) * recoilDist;
+              actorScrX += offX;
+              actorScrY += offY;
+              groundScrX += offX;
+              groundScrY += offY;
+            }
           } else {
             const isMoving = Boolean(actor.isMoving && actor.path && actor.path.length > 0);
             const isStealth = actor.id === this.game.player.id && this.game.isStealthActive;
@@ -6341,23 +6607,51 @@ export class IsoSceneView {
           if (this.bufferMode === 'final_pbr') {
             const shadowGfx = this.groundShadowsGraphics;
             if (isDead) {
-              // Expanding deep blood pool beneath fallen corpse
+              // Rich expanding multi-lobe crimson blood pool beneath fallen beast/corpse
+              const seed = (actor.id.charCodeAt(actor.id.length - 1) || 7) * 1.37;
               shadowGfx
-                .ellipse(groundScrX, groundScrY + 1, 22 * bloodPoolScale, 11 * bloodPoolScale)
-                .fill({ color: 0x3d0808, alpha: 0.85 * bloodPoolScale });
+                .ellipse(groundScrX, groundScrY + 2, 40 * bloodPoolScale, 20 * bloodPoolScale)
+                .fill({ color: 0x820c0c, alpha: 0.84 * bloodPoolScale })
+                .ellipse(groundScrX + 4, groundScrY + 3, 29 * bloodPoolScale, 14.5 * bloodPoolScale)
+                .fill({ color: 0x580606, alpha: 0.92 * bloodPoolScale })
+                .ellipse(groundScrX + 2, groundScrY + 2, 16 * bloodPoolScale, 8 * bloodPoolScale)
+                .fill({ color: 0x2c0303, alpha: 0.96 * bloodPoolScale });
+              // Radiating blood trickles & droplets around the fallen body
+              for (let k = 0; k < 4; k++) {
+                const ang = seed + k * 1.58;
+                const rx = Math.cos(ang) * (30 + (k % 2) * 11) * bloodPoolScale;
+                const ry = Math.sin(ang) * (15 + (k % 2) * 5.5) * bloodPoolScale;
+                shadowGfx
+                  .ellipse(
+                    groundScrX + rx,
+                    groundScrY + 2 + ry,
+                    (7.5 - k * 1.0) * bloodPoolScale,
+                    (3.8 - k * 0.5) * bloodPoolScale
+                  )
+                  .fill({ color: k % 2 === 0 ? 0x8c0f0f : 0x5c0606, alpha: 0.8 * bloodPoolScale });
+              }
+              // Soft dark contact shadow directly under the fallen body so it sits solidly on the pool
               shadowGfx
-                .ellipse(groundScrX + 2, groundScrY + 2, 12 * bloodPoolScale, 6 * bloodPoolScale)
-                .fill({ color: 0x1a0303, alpha: 0.95 * bloodPoolScale });
+                .ellipse(groundScrX, groundScrY + 1, 22 * bloodPoolScale, 9 * bloodPoolScale)
+                .fill({ color: 0x0a0202, alpha: 0.42 * bloodPoolScale });
             } else {
               const motionForShadow = this.actorVisualMotion.get(actor.id);
               const shadowBlend = motionForShadow ? motionForShadow.locomotionBlend : 0;
+              let pounceAirLiftPx = 0;
+              if (isNative3D && actor.attackAnimTimer && actor.attackAnimTimer > 0 && !this.reducedMotion) {
+                const maxT = actor.attackAnimMaxTimer || 0.833;
+                const p = 1 - Math.max(0, actor.attackAnimTimer) / maxT;
+                if (p > 0.24 && p < 0.56) {
+                  pounceAirLiftPx = Math.sin(((p - 0.24) / 0.32) * Math.PI) * 9.5;
+                }
+              }
               const strideAirLift =
                 !this.reducedMotion && shadowBlend > 0.05 && archetype !== 'slither' && !isHovering
                   ? Math.abs(Math.sin(actor.animTimer * 1.5)) *
                     (archetype === 'quadruped' ? 4.2 : 2.0) *
                     shadowBlend
                   : 0;
-              const verticalLiftPx = Math.max(0, groundScrY - actorScrY) + strideAirLift;
+              const verticalLiftPx = Math.max(0, groundScrY - actorScrY) + strideAirLift + pounceAirLiftPx;
               const shadowAirScale = Math.max(0.72, 1 - verticalLiftPx * 0.028);
               const strideShadowStretchX =
                 1 + (archetype === 'quadruped' ? 0.14 : 0.06) * shadowBlend;
@@ -6380,13 +6674,17 @@ export class IsoSceneView {
                 shadowOffsetY = (dy / len) * 7;
               }
 
-              // Layer 1: Dense tight contact shadow directly beneath feet (scales with jump/gallop/hover height)
+              // Layer 1: Dense tight contact shadow directly beneath feet/paws (elongated for quadrupeds)
+              const isQuad = archetype === 'quadruped';
+              const isSideFacing = rotDir === 1 || rotDir === 2 || rotDir === 4 || rotDir === 5;
+              const baseShadowRx = isQuad ? (isSideFacing ? 24 : 16) : 13;
+              const baseShadowRy = isQuad ? (isSideFacing ? 10 : 8.5) : 6.5;
               shadowGfx
                 .ellipse(
                   groundScrX,
                   groundScrY + 1,
-                  13 * shadowAirScale * strideShadowStretchX,
-                  6.5 * shadowAirScale
+                  baseShadowRx * shadowAirScale * strideShadowStretchX,
+                  baseShadowRy * shadowAirScale
                 )
                 .fill({ color: 0x010204, alpha: 0.44 * shadowAirScale });
               // Layer 2: Directional penumbra cast shadow away from light
@@ -6502,9 +6800,9 @@ export class IsoSceneView {
 
           if (customActor) {
             tex = useNormalTex ? customActor.pair.normalMat : customActor.pair.albedo;
-            texScale = 1;
+            texScale = customActor.texScale ?? 1;
             spriteAnchorX = customActor.pair.anchorX;
-            spriteAnchorY = isDead ? 0.65 : customActor.pair.anchorY;
+            spriteAnchorY = isDead && !isNative3D ? 0.65 : customActor.pair.anchorY;
             customMirrorSign = customActor.mirrorX ? -1 : 1;
           } else {
             const charTex = this.getCharacterTextures(actor);
