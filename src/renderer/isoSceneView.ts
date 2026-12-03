@@ -2575,6 +2575,9 @@ export class IsoSceneView {
           this.game.combatState.active ||
           /galop|bieg|run/i.test(`${actor.id} ${actor.recipe?.name ?? ''}`));
 
+      const isPlayerActor = actor.id === this.game.player.id;
+      const isStealthMoving = isPlayerActor && Boolean(this.game.isStealthActive) && isMovingNow;
+
       let desiredRole: SpriteSheet3DClipRole = 'idle';
       if (isDead) {
         desiredRole = 'death';
@@ -2582,10 +2585,14 @@ export class IsoSceneView {
         desiredRole = 'hit';
       } else if (actor.attackAnimTimer && actor.attackAnimTimer > 0) {
         desiredRole = 'attack';
+      } else if (isStealthMoving && sheetSpec.clips.stealth_walk) {
+        desiredRole = 'stealth_walk';
       } else if (wantsRun && sheetSpec.clips.run) {
         desiredRole = 'run';
       } else if (isMovingNow) {
         desiredRole = 'walk';
+      } else if (this.game.combatState.active && sheetSpec.clips.idle_combat) {
+        desiredRole = 'idle_combat';
       }
 
       const clip =
@@ -2640,13 +2647,15 @@ export class IsoSceneView {
             const maxT = actor.attackAnimMaxTimer || 0.833;
             const progress = Math.min(1, Math.max(0, 1 - actor.attackAnimTimer / maxT));
             frameIdx = Math.min(frameCount - 1, Math.floor(progress * frameCount));
-          } else if (desiredRole === 'walk' || desiredRole === 'run') {
+          } else if (desiredRole === 'walk' || desiredRole === 'stealth_walk' || desiredRole === 'run') {
             // Distance-locked 3D gait phase: eliminates foot-sliding / ice-skating at any move speed!
             const totalDist = this.actorTotalDist.get(actor.id) ?? 0;
             const tilesPerCycle =
               desiredRole === 'run'
                 ? (sheetSpec.runTilesPerCycle ?? 1.82)
-                : (sheetSpec.walkTilesPerCycle ?? 0.68);
+                : desiredRole === 'stealth_walk'
+                  ? (sheetSpec.walkTilesPerCycle ?? 0.92) * 0.85
+                  : (sheetSpec.walkTilesPerCycle ?? 0.68);
             const phase = (totalDist / tilesPerCycle) % 1;
             frameIdx = ((Math.floor(phase * frameCount) % frameCount) + frameCount) % frameCount;
           } else {

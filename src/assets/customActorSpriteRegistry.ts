@@ -8,7 +8,15 @@ export interface CustomActorLookup {
   mainHand?: string;
 }
 
-export type SpriteSheet3DClipRole = 'idle' | 'walk' | 'run' | 'attack' | 'hit' | 'death';
+export type SpriteSheet3DClipRole =
+  | 'idle'
+  | 'idle_combat'
+  | 'walk'
+  | 'stealth_walk'
+  | 'run'
+  | 'attack'
+  | 'hit'
+  | 'death';
 
 export interface SpriteSheet3DClipSpec {
   albedoUrl: string;
