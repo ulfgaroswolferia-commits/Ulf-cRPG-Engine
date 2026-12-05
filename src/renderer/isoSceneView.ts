@@ -2584,7 +2584,13 @@ export class IsoSceneView {
       } else if (actor.hitRecoilTimer && actor.hitRecoilTimer > 0) {
         desiredRole = 'hit';
       } else if (actor.attackAnimTimer && actor.attackAnimTimer > 0) {
-        desiredRole = 'attack';
+        if (actor.attackVariant === 1 && sheetSpec.clips.attack_2) {
+          desiredRole = 'attack_2';
+        } else if (actor.attackVariant === 2 && sheetSpec.clips.attack_3) {
+          desiredRole = 'attack_3';
+        } else {
+          desiredRole = 'attack';
+        }
       } else if (isStealthMoving && sheetSpec.clips.stealth_walk) {
         desiredRole = 'stealth_walk';
       } else if (wantsRun && sheetSpec.clips.run) {
@@ -2643,7 +2649,11 @@ export class IsoSceneView {
             const maxT = actor.hitRecoilMaxTimer || 0.5;
             const progress = Math.min(1, Math.max(0, 1 - actor.hitRecoilTimer / maxT));
             frameIdx = Math.min(frameCount - 1, Math.floor(progress * frameCount));
-          } else if (desiredRole === 'attack' && actor.attackAnimTimer && actor.attackAnimTimer > 0) {
+          } else if (
+            (desiredRole === 'attack' || desiredRole === 'attack_2' || desiredRole === 'attack_3') &&
+            actor.attackAnimTimer &&
+            actor.attackAnimTimer > 0
+          ) {
             const maxT = actor.attackAnimMaxTimer || 0.833;
             const progress = Math.min(1, Math.max(0, 1 - actor.attackAnimTimer / maxT));
             frameIdx = Math.min(frameCount - 1, Math.floor(progress * frameCount));
@@ -4855,18 +4865,6 @@ export class IsoSceneView {
         intensity: 1.45 + Math.sin(this.elapsedSeconds * 5.0) * 0.08,
         radiusPx: 5.8 * (TILE_WIDTH * 0.5)
       });
-    } else {
-      // Subtle personal adventurer fill / aura light (ARPG standard so hero is always readable)
-      result.push({
-        screenX: pScr.x,
-        screenY: pScr.y,
-        zHeightPx: 38,
-        r: 0.88,
-        g: 0.82,
-        b: 0.94,
-        intensity: 0.65,
-        radiusPx: 3.6 * (TILE_WIDTH * 0.5)
-      });
     }
 
     return result;
@@ -4891,12 +4889,14 @@ export class IsoSceneView {
     this.scratchSurface.roughness = roughness;
     this.scratchSurface.metallic = metallic;
 
+    // Keep night moonlight readable near the hero (distant areas fade into night fog-of-war in GLSL)
+    const effectiveAmbient = Math.max(0.42, this.game.ambientLightIntensity);
     const lit = evaluateDeferredPbrLightAtPoint(
       sx,
       sy,
       this.scratchSurface,
       lights,
-      this.game.ambientLightIntensity,
+      effectiveAmbient,
       this.scratchPbrLit
     );
 
@@ -5017,6 +5017,22 @@ export class IsoSceneView {
       ambient: this.game.ambientLightIntensity,
       lightningFlash: this.reducedMotion ? 0 : this.lightningFlashIntensity
     });
+    const pRotForFog = toRotatedContinuous(
+      this.game.player.x,
+      this.game.player.y,
+      mapW,
+      mapH,
+      this.rotation
+    );
+    const pScrForFog = gridToScreen(pRotForFog.rx, pRotForFog.ry, this.game.player.z);
+    const playerCanvasX = (this.cameraOffsetX + shakeX) + pScrForFog.x * this.zoom;
+    const playerCanvasY = (this.cameraOffsetY + shakeY) + (pScrForFog.y - 24) * this.zoom;
+    const nightFogStrength =
+      this.timeOfDay === 'noc'
+        ? 0.92
+        : this.game.ambientLightIntensity < 0.38
+          ? Math.min(0.92, (0.38 - this.game.ambientLightIntensity) / 0.16)
+          : 0.0;
     updateAtmosphericFilterUniforms(
       this.postFilter,
       this.game.ambientLightIntensity,
@@ -5028,7 +5044,12 @@ export class IsoSceneView {
       screenLights,
       viewW * 0.5,
       viewH * 0.5,
-      atmosExtras
+      {
+        ...atmosExtras,
+        playerScreenX: playerCanvasX,
+        playerScreenY: playerCanvasY,
+        nightFogStrength
+      }
     );
 
     // When the WebGL per-pixel atmospheric post-filter is active, floor tiles MUST use a uniform
@@ -6866,11 +6887,6 @@ export class IsoSceneView {
                     .lineTo(groundScrX, groundScrY + retR * 0.5 + 4)
                     .stroke({ color: 0xff5252, width: 2.0, alpha: 0.95 });
                 }
-              } else if (actor.id === this.game.player.id) {
-                shadowGfx
-                  .ellipse(groundScrX, groundScrY, 21, 10.5)
-                  .fill({ color: 0x2d6a4f, alpha: 0.1 })
-                  .stroke({ color: 0x67b987, width: 1.6, alpha: 0.62 });
               } else if (actor.combat?.isHostile) {
                 shadowGfx
                   .ellipse(groundScrX, groundScrY, 21, 10.5)
@@ -7008,6 +7024,29 @@ export class IsoSceneView {
                 this.debugOverlayContainer.addChild(warnLabel);
               }
             }
+          }
+
+          // Sims-like faceted emerald diamond marker above the hero's head (replaces ground highlight/glow)
+          if (isPlayer && !isDead && this.bufferMode === 'final_pbr') {
+            const bob = this.reducedMotion ? 0 : Math.sin(this.elapsedSeconds * 3.4) * 2.4;
+            const mx = Math.round(actorScrX);
+            const my = Math.round(groundScrY - (showHpBar ? 92 : 82) + bob);
+            const hw = 5.5;
+            const hh = 9.5;
+            // Outer diamond silhouette + dark rim
+            batchedHpBarsGfx
+              .poly([mx, my - hh, mx + hw, my, mx, my + hh, mx - hw, my])
+              .fill({ color: 0x22c55e, alpha: 0.92 })
+              .stroke({ color: 0x052e16, width: 1.4, alpha: 0.92 });
+            // Left sunlit facet
+            batchedHpBarsGfx
+              .poly([mx, my - hh, mx, my + hh, mx - hw, my])
+              .fill({ color: 0x86efac, alpha: 0.72 });
+            // Top specular glint
+            batchedHpBarsGfx
+              .poly([mx, my - hh + 1.5, mx + 2.2, my - 1.5, mx, my - 0.5, mx - 2.6, my - 1.5])
+              .fill({ color: 0xf0fdf4, alpha: 0.8 });
+            hasBatchedHpBars = true;
           }
 
           // Floating nameplate for story NPCs, Hostile Enemies, Dead Corpses, and Player

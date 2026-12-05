@@ -148,6 +148,8 @@ uniform float uCloudShadowStrength;
 uniform float uGodRayStrength;
 uniform float uLightningFlash;
 uniform float uLightningWarm;
+uniform vec2 uPlayerScreenPos;
+uniform float uNightFogStrength;
 uniform vec4 uLight0PosRad;
 uniform vec4 uLight0ColInt;
 uniform vec4 uLight1PosRad;
@@ -266,9 +268,9 @@ void main(void) {
 
     // Natural ambient illumination with time-of-day atmospheric color grading
     // Cool crisp moonlight at low ambient; subtle warm golden daylight at high ambient
-    float ambFactor = mix(0.58, 1.03, clamp(uAmbient, 0.1, 1.0));
+    float ambFactor = mix(0.76, 1.03, clamp(uAmbient, 0.1, 1.0));
     float dayFactor = smoothstep(0.32, 0.85, uAmbient);
-    vec3 ambientTint = mix(vec3(0.88, 0.94, 1.08), vec3(1.03, 0.99, 0.94), dayFactor);
+    vec3 ambientTint = mix(vec3(0.86, 0.92, 1.08), vec3(1.03, 0.99, 0.94), dayFactor);
     vec3 ambientCol = base.rgb * ambientTint * ambFactor * dappleMod;
 
     vec3 dynamicLights = vec3(0.0);
@@ -318,6 +320,20 @@ void main(void) {
     float luma = dot(graded, vec3(0.299, 0.587, 0.114));
     graded = mix(vec3(luma), graded, 1.06);
 
+    // Nocturnal Fog of War starting ~3.8 isometric tiles away from the hero
+    if (uNightFogStrength > 0.001) {
+        vec2 deltaFromPlayer = (vScreenPx - uPlayerScreenPos) / max(0.2, uZoom);
+        float isoTileDist = length(vec2(deltaFromPlayer.x / 32.0, deltaFromPlayer.y / 16.0));
+        float fogNoise = fbmMist(worldCoord * 0.0065 + vec2(uTime * 0.022, -uTime * 0.014));
+        float noisyDist = isoTileDist + (fogNoise - 0.5) * 1.15;
+        float fogFactor = smoothstep(3.6, 8.8, noisyDist) * uNightFogStrength;
+        // Dynamic lights (torches, campfires, crystals) carve warm pockets through the night fog
+        float lightPunch = clamp(dot(dynamicLights, vec3(0.65, 0.65, 0.65)), 0.0, 0.72);
+        fogFactor = clamp(fogFactor * (1.0 - lightPunch), 0.0, 0.94);
+        vec3 nightFogColor = vec3(0.035, 0.052, 0.088) + vec3(0.025, 0.036, 0.055) * fogNoise;
+        graded = mix(graded, nightFogColor, fogFactor);
+    }
+
     // Gentle vignette
     vec2 centered = vTextureCoord * 2.0 - 1.0;
     float vig = clamp(1.0 - dot(centered, centered) * 0.14, 0.75, 1.0);
@@ -348,6 +364,8 @@ export function createAtmosphericPostFilter(): Filter | null {
           uGodRayStrength: { value: 0.0, type: 'f32' },
           uLightningFlash: { value: 0.0, type: 'f32' },
           uLightningWarm: { value: 0.0, type: 'f32' },
+          uPlayerScreenPos: { value: [640, 360], type: 'vec2<f32>' },
+          uNightFogStrength: { value: 0.0, type: 'f32' },
           uLight0PosRad: { value: [0, 0, 42, 0], type: 'vec4<f32>' },
           uLight0ColInt: { value: [1, 0.65, 0.25, 0], type: 'vec4<f32>' },
           uLight1PosRad: { value: [0, 0, 42, 0], type: 'vec4<f32>' },
@@ -388,6 +406,9 @@ export interface AtmosphericUniformExtras {
   godRayStrength?: number;
   lightningFlash?: number;
   lightningWarm?: number;
+  playerScreenX?: number;
+  playerScreenY?: number;
+  nightFogStrength?: number;
 }
 
 export function updateAtmosphericFilterUniforms(
@@ -422,6 +443,15 @@ export function updateAtmosphericFilterUniforms(
   group.uGodRayStrength = extras?.godRayStrength ?? 0.0;
   group.uLightningFlash = extras?.lightningFlash ?? 0.0;
   group.uLightningWarm = extras?.lightningWarm ?? 0.0;
+  const px = extras?.playerScreenX ?? viewportCenterX;
+  const py = extras?.playerScreenY ?? viewportCenterY;
+  if (!group.uPlayerScreenPos) {
+    group.uPlayerScreenPos = [px, py];
+  } else {
+    group.uPlayerScreenPos[0] = px;
+    group.uPlayerScreenPos[1] = py;
+  }
+  group.uNightFogStrength = extras?.nightFogStrength ?? 0.0;
 
   const selectedLights: ScreenSpacePointLight[] =
     lights.length <= MAX_POST_LIGHTS

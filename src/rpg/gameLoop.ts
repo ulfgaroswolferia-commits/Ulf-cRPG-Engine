@@ -110,6 +110,7 @@ export interface ActorEntity {
   combat?: ActorCombatComponent;
   attackAnimTimer?: number;
   attackAnimMaxTimer?: number;
+  attackVariant?: 0 | 1 | 2;
   attackTargetX?: number;
   attackTargetY?: number;
   hitRecoilTimer?: number;
@@ -123,6 +124,12 @@ export interface ActorEntity {
   isFallenCorpse?: boolean;
   aggroCooldownTimer?: number;
   aggroReactionTimer?: number;
+}
+
+export function pickNextAttackVariant(prev?: 0 | 1 | 2): 0 | 1 | 2 {
+  const candidates: Array<0 | 1 | 2> =
+    prev === 0 ? [1, 2] : prev === 1 ? [0, 2] : prev === 2 ? [0, 1] : [0, 1, 2];
+  return candidates[Math.floor(Math.random() * candidates.length)] ?? 0;
 }
 
 export interface CombatAttackEvent {
@@ -2575,7 +2582,10 @@ export class CrpgGameState {
     }
 
     // Trigger visual animation timers (native 3D models use full Blender clip duration @ native FPS)
-    const playerAttackDur = this.resolveCombatClipDuration(this.player, 'attack', 0.22);
+    const nextVariant = pickNextAttackVariant(this.player.attackVariant);
+    this.player.attackVariant = nextVariant;
+    const attackRole = nextVariant === 1 ? 'attack_2' : nextVariant === 2 ? 'attack_3' : 'attack';
+    const playerAttackDur = this.resolveCombatClipDuration(this.player, attackRole, 0.22);
     this.player.attackAnimTimer = playerAttackDur;
     this.player.attackAnimMaxTimer = playerAttackDur;
     this.player.attackTargetX = enemy.x;
@@ -2857,7 +2867,11 @@ export class CrpgGameState {
       `${def.icon} [${def.name}] ${critical ? 'KRYTYK! ' : ''}Zadano ${damageDealt} obr. ${dative(enemy.recipe.name)}${statusText}.`
     );
 
-    const playerSkillAttackDur = this.resolveCombatClipDuration(this.player, 'attack', 0.22);
+    const nextSkillVariant = pickNextAttackVariant(this.player.attackVariant);
+    this.player.attackVariant = nextSkillVariant;
+    const skillAttackRole =
+      nextSkillVariant === 1 ? 'attack_2' : nextSkillVariant === 2 ? 'attack_3' : 'attack';
+    const playerSkillAttackDur = this.resolveCombatClipDuration(this.player, skillAttackRole, 0.22);
     this.player.attackAnimTimer = playerSkillAttackDur;
     this.player.attackAnimMaxTimer = playerSkillAttackDur;
     this.player.attackTargetX = enemy.x;
@@ -4626,7 +4640,11 @@ export class CrpgGameState {
       }
     }
 
-    const playerMoveSpeed = this.isStealthActive ? 4.2 * 0.78 : 4.2;
+    const playerMoveSpeed = this.isStealthActive
+      ? 2.1
+      : this.combatState.active
+        ? 3.55
+        : 2.75;
     this.updateActorMovement(this.player, dtSeconds, playerMoveSpeed, true);
 
     if (this.combatState.active) {
@@ -4767,7 +4785,9 @@ export class CrpgGameState {
       isPlayer: actor.id === this.player.id,
       mainHand: actor.recipe?.equipment?.mainHand ?? undefined
     });
-    const clip = spec?.spriteSheet3D?.clips[role];
+    const clip =
+      spec?.spriteSheet3D?.clips[role] ??
+      ((role === 'attack_2' || role === 'attack_3') ? spec?.spriteSheet3D?.clips.attack : undefined);
     if (clip && clip.frames > 0 && clip.fps > 0) {
       return Math.max(fallbackSec, clip.frames / clip.fps);
     }

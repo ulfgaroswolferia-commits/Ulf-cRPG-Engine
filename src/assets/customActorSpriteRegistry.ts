@@ -15,6 +15,8 @@ export type SpriteSheet3DClipRole =
   | 'stealth_walk'
   | 'run'
   | 'attack'
+  | 'attack_2'
+  | 'attack_3'
   | 'hit'
   | 'death';
 
