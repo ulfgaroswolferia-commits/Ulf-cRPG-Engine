@@ -6887,6 +6887,15 @@ export class IsoSceneView {
                     .lineTo(groundScrX, groundScrY + retR * 0.5 + 4)
                     .stroke({ color: 0xff5252, width: 2.0, alpha: 0.95 });
                 }
+              } else if (isPlayer) {
+                // Subtle Pillars of Eternity-style playable character ground ring
+                const stealthDim = this.game.isStealthActive ? 0.72 : 1;
+                shadowGfx
+                  .ellipse(groundScrX, groundScrY, 20.5, 10.25)
+                  .fill({ color: 0x34a86e, alpha: 0.065 * stealthDim })
+                  .stroke({ color: 0x0f3d26, width: 2.6, alpha: 0.22 * stealthDim })
+                  .ellipse(groundScrX, groundScrY, 20.5, 10.25)
+                  .stroke({ color: 0x6ee7a8, width: 1.25, alpha: 0.44 * stealthDim });
               } else if (actor.combat?.isHostile) {
                 shadowGfx
                   .ellipse(groundScrX, groundScrY, 21, 10.5)
@@ -7024,29 +7033,6 @@ export class IsoSceneView {
                 this.debugOverlayContainer.addChild(warnLabel);
               }
             }
-          }
-
-          // Sims-like faceted emerald diamond marker above the hero's head (replaces ground highlight/glow)
-          if (isPlayer && !isDead && this.bufferMode === 'final_pbr') {
-            const bob = this.reducedMotion ? 0 : Math.sin(this.elapsedSeconds * 3.4) * 2.4;
-            const mx = Math.round(actorScrX);
-            const my = Math.round(groundScrY - (showHpBar ? 92 : 82) + bob);
-            const hw = 5.5;
-            const hh = 9.5;
-            // Outer diamond silhouette + dark rim
-            batchedHpBarsGfx
-              .poly([mx, my - hh, mx + hw, my, mx, my + hh, mx - hw, my])
-              .fill({ color: 0x22c55e, alpha: 0.92 })
-              .stroke({ color: 0x052e16, width: 1.4, alpha: 0.92 });
-            // Left sunlit facet
-            batchedHpBarsGfx
-              .poly([mx, my - hh, mx, my + hh, mx - hw, my])
-              .fill({ color: 0x86efac, alpha: 0.72 });
-            // Top specular glint
-            batchedHpBarsGfx
-              .poly([mx, my - hh + 1.5, mx + 2.2, my - 1.5, mx, my - 0.5, mx - 2.6, my - 1.5])
-              .fill({ color: 0xf0fdf4, alpha: 0.8 });
-            hasBatchedHpBars = true;
           }
 
           // Floating nameplate for story NPCs, Hostile Enemies, Dead Corpses, and Player
