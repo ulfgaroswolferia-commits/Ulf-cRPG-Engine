@@ -1,5 +1,13 @@
 import { determineActionCursor, getCursorCss } from '../ui/cursorManager';
 import {
+  getAmbientCrow3DSpec,
+  registerAmbientCrow3DSpec,
+  spawnPerchedCrowsForMap,
+  updatePerchedCrows,
+  type PerchedCrow
+} from './ambientCrowSystem';
+export { registerAmbientCrow3DSpec };
+import {
   Application,
   Container,
   Filter,
@@ -767,7 +775,7 @@ interface FloatingParticle {
   maxLife: number;
   color: number;
   size: number;
-  kind?: 'ember' | 'mote' | 'leaf' | 'firefly' | 'mist' | 'dust' | 'smoke' | 'moth' | 'blood' | 'blood_mist';
+  kind?: 'ember' | 'mote' | 'leaf' | 'firefly' | 'mist' | 'dust' | 'smoke' | 'moth' | 'blood' | 'blood_mist' | 'feather';
   phase?: number;
   groundZ?: number;
 }
@@ -1222,11 +1230,14 @@ export class IsoSceneView {
   private cachedSmokeProps: WorldPropEntity[] = [];
   private readonly ambientBirds: AmbientBird[] = [];
   private ambientBirdCooldown = 2.5;
+  private perchedCrows: PerchedCrow[] = [];
+  private perchedCrowsMapKey = '';
   private cachedIsOutdoor = true;
   public timeOfDay: AmbientTimeOfDay = 'dzien';
   public getTelegraphedIntent?: (actorId: string) => string | null;
   public getActorStatuses?: (actorId: string) => readonly string[];
   public onWeatherFlash?: (kind: 'thunder' | 'spark') => void;
+  public onCrowSpooked?: () => void;
   private readonly reducedMotion: boolean =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
@@ -2953,6 +2964,8 @@ export class IsoSceneView {
     this.particles.length = 0;
     this.ambientBirds.length = 0;
     this.ambientBirdCooldown = 2.5;
+    this.perchedCrows.length = 0;
+    this.perchedCrowsMapKey = '';
     this.slashArcs.length = 0;
     this.projectiles.length = 0;
     this.groundDecals.length = 0;
@@ -4055,6 +4068,11 @@ export class IsoSceneView {
         p.x += p.vx * dt;
         p.y += p.vy * dt;
         p.z = Math.max(p.groundZ ?? 0, p.z + p.vz * dt);
+      } else if (p.kind === 'feather') {
+        const ph = (p.phase ?? 0) + p.life * 4.2;
+        p.x += (p.vx + Math.sin(ph) * 0.35) * dt;
+        p.y += (p.vy + Math.cos(ph * 0.8) * 0.25) * dt;
+        p.z = Math.max(p.groundZ ?? 0, p.z + (p.vz + Math.sin(ph * 1.5) * 0.08) * dt);
       } else if (p.kind === 'moth') {
         const ph = (p.phase ?? 0) + p.life * 6.4;
         p.x += (p.vx + Math.cos(ph) * 0.55) * dt;
@@ -4066,6 +4084,52 @@ export class IsoSceneView {
         p.x += p.vx * dt;
         p.y += p.vy * dt;
         p.z += p.vz * dt;
+      }
+    }
+
+    // Perched crows on outdoor fences/signposts that take flight when the player walks near
+    const crowMapKey = `${this.game.map.width}x${this.game.map.height}:${this.game.map.props.length}:${this.cachedIsOutdoor ? '1' : '0'}`;
+    if (this.perchedCrowsMapKey !== crowMapKey) {
+      this.perchedCrowsMapKey = crowMapKey;
+      const seed = this.game.map.width * 73 + this.game.map.height * 31 + this.game.map.props.length * 17;
+      this.perchedCrows = spawnPerchedCrowsForMap(
+        this.game.map.props,
+        this.cachedIsOutdoor,
+        seed
+      );
+    }
+    if (this.perchedCrows.length > 0) {
+      const spookEvents = updatePerchedCrows(
+        this.perchedCrows,
+        this.game.player.x,
+        this.game.player.y,
+        Boolean(this.game.isStealthActive),
+        dt,
+        this.game.map.width,
+        this.game.map.height,
+        this.reducedMotion
+      );
+      for (const ev of spookEvents) {
+        this.onCrowSpooked?.();
+        if (!this.reducedMotion) {
+          for (let f = 0; f < 3; f++) {
+            this.particles.push({
+              x: ev.crow.x + (Math.random() - 0.5) * 0.22,
+              y: ev.crow.y + (Math.random() - 0.5) * 0.22,
+              z: ev.crow.z + 0.65 + Math.random() * 0.25,
+              vx: (Math.random() - 0.5) * 0.45,
+              vy: (Math.random() - 0.5) * 0.45,
+              vz: -0.28 - Math.random() * 0.14,
+              life: 0,
+              maxLife: 1.5 + Math.random() * 0.7,
+              color: 0x161922,
+              size: 2.3 + Math.random() * 0.8,
+              kind: 'feather',
+              phase: Math.random() * Math.PI * 2,
+              groundZ: ev.crow.baseZ
+            });
+          }
+        }
       }
     }
 
@@ -7372,6 +7436,11 @@ export class IsoSceneView {
           this.lightingOverlayGraphics
             .circle(scrP.x, scrP.y, p.size * expand)
             .fill({ color: p.color, alpha: mistAlpha });
+        } else if (p.kind === 'feather') {
+          const sway = Math.sin((p.phase ?? 0) + p.life * 5.2);
+          this.lightingOverlayGraphics
+            .ellipse(scrP.x, scrP.y, p.size * 1.45, Math.max(0.8, p.size * 0.42 * (0.65 + 0.35 * Math.abs(sway))))
+            .fill({ color: p.color, alpha: envelope * 0.88 });
         } else if (p.kind === 'moth') {
           const flutter = 0.65 + 0.35 * Math.abs(Math.sin((p.phase ?? 0) + p.life * 14));
           this.lightingOverlayGraphics
@@ -7415,6 +7484,99 @@ export class IsoSceneView {
           .stroke({ color: 0x111318, width: 2.2 * b.scale, alpha: edgeFade * 0.82 })
           .ellipse(scrBird.x, scrBird.y + 0.5, 3.0 * b.scale, 1.5 * b.scale)
           .fill({ color: 0x111318, alpha: edgeFade * 0.88 });
+      }
+
+      // 4c. Render Perched / Spooked Fence Crows (auto-upgrades to 3D `kruk_ostrze` sprite sheet when available)
+      const crow3DSpec = getAmbientCrow3DSpec();
+      for (const c of this.perchedCrows) {
+        const cx = Math.max(0, Math.min(mapW - 1, Math.floor(c.x)));
+        const cy = Math.max(0, Math.min(mapH - 1, Math.floor(c.y)));
+        const groundZ = this.game.map.tiles[cy]?.[cx]?.z ?? c.baseZ;
+        const rotC = toRotatedContinuous(c.x, c.y, mapW, mapH, this.rotation);
+        const scrShadow = gridToScreen(rotC.rx, rotC.ry, groundZ);
+        const scrCrow = gridToScreen(rotC.rx, rotC.ry, c.z);
+        const cyScr = scrCrow.y - c.perchOffsetPx;
+        const flightFade =
+          c.state === 'flying' ? Math.max(0, Math.min(1, (4.6 - c.stateTimer) / 0.9)) : 1;
+
+        // If 3D sprite pack `kruk_ostrze` is registered and loaded, render the 8-dir 3D sprite
+        let rendered3D = false;
+        if (crow3DSpec) {
+          const role: SpriteSheet3DClipRole =
+            c.state === 'perched' ? 'idle' : c.state === 'takeoff' ? 'attack' : 'run';
+          const clip = crow3DSpec.clips[role] ?? crow3DSpec.clips.idle;
+          if (clip) {
+            this.loadSpriteSheet3DClip(clip.albedoUrl, clip);
+            const loaded = this.spriteSheet3DClipCache.get(clip.albedoUrl);
+            if (loaded && loaded.albedoFrames.length > 0) {
+              const bDir = mapIsoDirection8ToBlenderDir(((c.dir3D + this.rotation * 2) % 8) as Direction8);
+              const dirIdx = Math.max(0, clip.directions.indexOf(bDir));
+              const frames = loaded.albedoFrames[dirIdx] ?? loaded.albedoFrames[0];
+              if (frames && frames.length > 0) {
+                const rawIdx = Math.floor(c.stateTimer * clip.fps);
+                const fIdx = clip.loop
+                  ? rawIdx % frames.length
+                  : Math.min(frames.length - 1, rawIdx);
+                const sp = this.displayPool.sprite(frames[fIdx]);
+                sp.anchor.set(crow3DSpec.anchorX, crow3DSpec.anchorY);
+                sp.position.set(scrCrow.x, cyScr);
+                sp.scale.set(crow3DSpec.frameScale * c.scale);
+                sp.alpha = flightFade;
+                this.sortedObjectLayer.addChild(sp);
+                rendered3D = true;
+              }
+            }
+          }
+        }
+
+        if (rendered3D) continue;
+
+        const s = c.scale;
+        if (c.state === 'perched') {
+          const dir = c.facing;
+          const headShift = c.headTurn * 1.1 * s;
+          // Subtle shadow on fence rail
+          this.lightingOverlayGraphics
+            .ellipse(scrCrow.x, cyScr + 2 * s, 5.2 * s, 2.0 * s)
+            .fill({ color: 0x06070a, alpha: 0.42 })
+            // Tail feathers angled down-back
+            .poly([
+              scrCrow.x - dir * 3 * s, cyScr - 1 * s,
+              scrCrow.x - dir * 8.5 * s, cyScr + 3.2 * s,
+              scrCrow.x - dir * 6.5 * s, cyScr + 4.4 * s,
+              scrCrow.x - dir * 1.5 * s, cyScr + 1.2 * s
+            ])
+            .fill({ color: 0x10131a, alpha: 0.96 })
+            // Compact raven body + subtle midnight-blue wing sheen
+            .ellipse(scrCrow.x, cyScr - 2.4 * s, 5.4 * s, 3.3 * s)
+            .fill({ color: 0x12151e, alpha: 0.98 })
+            .ellipse(scrCrow.x - dir * 0.8 * s, cyScr - 2.9 * s, 3.4 * s, 1.7 * s)
+            .fill({ color: 0x263147, alpha: 0.55 })
+            // Head + sharp beak + tiny glint eye
+            .circle(scrCrow.x + dir * 4.2 * s + headShift * 0.5, cyScr - 5.6 * s, 2.5 * s)
+            .fill({ color: 0x141822, alpha: 0.98 })
+            .poly([
+              scrCrow.x + dir * 6.0 * s + headShift * 0.6, cyScr - 6.1 * s,
+              scrCrow.x + dir * 9.6 * s + headShift * 0.9, cyScr - 5.1 * s,
+              scrCrow.x + dir * 5.8 * s + headShift * 0.6, cyScr - 4.4 * s
+            ])
+            .fill({ color: 0x2e323c, alpha: 0.98 })
+            .circle(scrCrow.x + dir * 5.0 * s + headShift * 0.5, cyScr - 6.0 * s, 0.55 * s)
+            .fill({ color: 0xdbeafe, alpha: 0.85 });
+        } else {
+          // Takeoff / Flying crow: ground shadow + wide flapping wings
+          const span = (c.state === 'takeoff' ? 11.5 : 13.0) * s;
+          const flap = Math.sin(c.wingPhase) * (c.state === 'takeoff' ? 6.8 : 5.2) * s;
+          this.lightingOverlayGraphics
+            .ellipse(scrShadow.x + 6, scrShadow.y + 3, span * 0.72, span * 0.3)
+            .fill({ color: 0x07090e, alpha: flightFade * 0.22 })
+            .moveTo(scrCrow.x - span, cyScr - flap)
+            .quadraticCurveTo(scrCrow.x - span * 0.42, cyScr - 4.2 * s, scrCrow.x, cyScr)
+            .quadraticCurveTo(scrCrow.x + span * 0.42, cyScr - 4.2 * s, scrCrow.x + span, cyScr - flap)
+            .stroke({ color: 0x0f1219, width: 2.8 * s, alpha: flightFade * 0.94 })
+            .ellipse(scrCrow.x, cyScr + 0.6 * s, 3.6 * s, 1.8 * s)
+            .fill({ color: 0x141822, alpha: flightFade * 0.96 });
+        }
       }
     }
 
