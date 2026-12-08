@@ -1222,6 +1222,10 @@ export class IsoSceneView {
   private cachedFloorTintKey = '';
   private cachedFloorStaticTintEntries: Array<{ sprite: Sprite; worldX: number; worldY: number }> = [];
   private lastCursorKey = '';
+  private lastHoverActionKey = '';
+  public onHoverActionChange?: (
+    info: { name: string; action: string; clientX: number; clientY: number } | null
+  ) => void;
   private cachedParticleMapRef: unknown = null;
   private cachedParticlePropsLen = -1;
   private cachedFireProps: WorldPropEntity[] = [];
@@ -2142,16 +2146,10 @@ export class IsoSceneView {
     this.onUiStateChange?.();
   }
 
-  public centerCameraOnPlayer(): void {
+  public centerCameraOnTile(tx: number, ty: number, z = 0, manualPan = true): void {
     const { width: mapW, height: mapH } = this.game.map;
-    const pRot = toRotatedContinuous(
-      this.game.player.x,
-      this.game.player.y,
-      mapW,
-      mapH,
-      this.rotation
-    );
-    const pScr = gridToScreen(pRot.rx, pRot.ry, this.game.player.z);
+    const tRot = toRotatedContinuous(tx, ty, mapW, mapH, this.rotation);
+    const tScr = gridToScreen(tRot.rx, tRot.ry, z);
     const screenW =
       (this.app.renderer ? this.app.screen.width : 0) ||
       (typeof window !== 'undefined' ? window.innerWidth : 0) ||
@@ -2160,12 +2158,35 @@ export class IsoSceneView {
       (this.app.renderer ? this.app.screen.height : 0) ||
       (typeof window !== 'undefined' ? window.innerHeight : 0) ||
       720;
-    this.cameraOffsetX = screenW * 0.5 - pScr.x * this.zoom;
-    this.cameraOffsetY = screenH * 0.53 - pScr.y * this.zoom;
-    this.isManualCameraPanning = false;
+    this.cameraOffsetX = screenW * 0.5 - tScr.x * this.zoom;
+    this.cameraOffsetY = screenH * 0.53 - tScr.y * this.zoom;
+    this.isManualCameraPanning = manualPan;
     this.cameraVelX = 0;
     this.cameraVelY = 0;
     this.targetZoom = this.zoom;
+  }
+
+  /**
+   * Centers the camera on an NPC or world prop by its ID (e.g. from the objective tracker).
+   * Returns true if a matching target was found in the current scene.
+   */
+  public focusCameraOnTarget(targetId: string): boolean {
+    if (!targetId) return false;
+    const npc = this.game.npcs.find((n) => n.id === targetId);
+    if (npc) {
+      this.centerCameraOnTile(npc.x, npc.y, npc.z, true);
+      return true;
+    }
+    const prop = this.game.map.props.find((p) => p.id === targetId);
+    if (prop) {
+      this.centerCameraOnTile(prop.x, prop.y, 0, true);
+      return true;
+    }
+    return false;
+  }
+
+  public centerCameraOnPlayer(): void {
+    this.centerCameraOnTile(this.game.player.x, this.game.player.y, this.game.player.z, false);
   }
 
   public getCharacterTextures(actor: ActorEntity): CharacterDualFrameTextures {
@@ -3672,6 +3693,8 @@ export class IsoSceneView {
 
     let hoveredNpc = null;
     let hoveredProp = null;
+    let hoveredNpcEntity: ActorEntity | undefined;
+    let hoveredPropEntity: ReturnType<CrpgGameState['getPropAtTile']>;
     let isWalkable = false;
 
     if (this.hoveredWorldTile) {
@@ -3680,6 +3703,7 @@ export class IsoSceneView {
 
       const npc = this.game.npcs.find((n) => n.tileX === x && n.tileY === y);
       if (npc) {
+        hoveredNpcEntity = npc;
         hoveredNpc = {
           id: npc.id,
           isAlive: Boolean(!npc.combat || npc.combat.isAlive),
@@ -3691,6 +3715,7 @@ export class IsoSceneView {
 
       const prop = this.game.getPropAtTile(x, y);
       if (prop) {
+        hoveredPropEntity = prop;
         hoveredProp = {
           id: prop.id,
           kind: prop.kind,
@@ -3714,6 +3739,51 @@ export class IsoSceneView {
     if (this.currentAppliedCursor !== targetCss) {
       this.currentAppliedCursor = targetCss;
       canvas.style.cursor = targetCss;
+    }
+
+    if (this.onHoverActionChange) {
+      let hoverInfo: { name: string; action: string; clientX: number; clientY: number } | null = null;
+      if (!this.isPointerOverUi && this.isPointerInsideViewport) {
+        if (hoveredNpcEntity) {
+          const isAlive = !hoveredNpcEntity.combat || hoveredNpcEntity.combat.isAlive;
+          const isHostile = Boolean(hoveredNpcEntity.combat?.isHostile);
+          const verb = !isAlive
+            ? hoveredNpcEntity.isLooted
+              ? ''
+              : 'Przeszukaj'
+            : isHostile
+              ? 'Atakuj'
+              : 'Rozmawiaj';
+          if (verb) {
+            hoverInfo = {
+              name: hoveredNpcEntity.recipe.name || hoveredNpcEntity.id,
+              action: verb,
+              clientX: this.pointerClientX,
+              clientY: this.pointerClientY
+            };
+          }
+        } else if (hoveredPropEntity && hoveredPropEntity.interactive) {
+          const verb =
+            hoveredPropEntity.kind === 'chest' || hoveredPropEntity.kind === 'door'
+              ? hoveredPropEntity.isOpen
+                ? 'Zbadaj'
+                : 'Otwórz'
+              : 'Użyj';
+          hoverInfo = {
+            name: hoveredPropEntity.name || hoveredPropEntity.id,
+            action: verb,
+            clientX: this.pointerClientX,
+            clientY: this.pointerClientY
+          };
+        }
+      }
+      const nextKey = hoverInfo
+        ? `${hoverInfo.name}|${hoverInfo.action}|${Math.round(hoverInfo.clientX / 4)}|${Math.round(hoverInfo.clientY / 4)}`
+        : '';
+      if (nextKey !== this.lastHoverActionKey) {
+        this.lastHoverActionKey = nextKey;
+        this.onHoverActionChange(hoverInfo);
+      }
     }
   }
 
