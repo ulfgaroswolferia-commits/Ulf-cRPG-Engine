@@ -439,6 +439,7 @@ export class CrpgGameState {
   public getCombatQuickBeltSlots?: () => Array<CombatQuickBeltSlot | null>;
   public onUseCombatQuickBeltSlot?: (slotIndex: number) => boolean;
   public isStealthActive = false;
+  public isPlayerRunning = false;
   public isSurpriseAmbushActive = false;
   public surpriseBonusPending = false;
   public onStealthDetectionCheck?: (enemy: ActorEntity, distance: number) => boolean;
@@ -451,6 +452,7 @@ export class CrpgGameState {
     }
     this.isStealthActive = !this.isStealthActive;
     if (this.isStealthActive) {
+      this.isPlayerRunning = false;
       this.addLog('Tryb skradania aktywny — unikaj stożków wzroku wrogów, aby zaatakować z zaskoczenia.', 'info');
     } else {
       this.addLog('Wstajesz z ukrycia.', 'info');
@@ -3609,7 +3611,11 @@ export class CrpgGameState {
     });
   }
 
-  public commandPlayerMoveTo(targetX: number, targetY: number): boolean {
+  public commandPlayerMoveTo(targetX: number, targetY: number, run = false): boolean {
+    this.isPlayerRunning = run && !this.combatState.active;
+    if (this.isPlayerRunning && this.isStealthActive) {
+      this.isStealthActive = false;
+    }
     this.player.pendingInteractionPropId = null;
     this.player.pendingDialogueActorId = null;
     this.player.pendingAttackTargetId = null;
@@ -4640,11 +4646,16 @@ export class CrpgGameState {
       }
     }
 
+    if (!this.player.isMoving || !this.player.path || this.player.path.length === 0) {
+      this.isPlayerRunning = false;
+    }
     const playerMoveSpeed = this.isStealthActive
       ? 2.1
       : this.combatState.active
         ? 3.55
-        : 2.75;
+        : this.isPlayerRunning
+          ? 4.35
+          : 2.75;
     this.updateActorMovement(this.player, dtSeconds, playerMoveSpeed, true);
 
     if (this.combatState.active) {

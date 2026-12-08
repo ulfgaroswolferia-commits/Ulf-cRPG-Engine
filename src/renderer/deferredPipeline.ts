@@ -206,11 +206,13 @@ float fbmMist(vec2 p) {
 vec3 evalPointLight(vec4 posRad, vec4 colInt, vec2 fragPx, vec3 N, vec3 albedo) {
     if (posRad.w <= 1.0 || colInt.w <= 0.001) return vec3(0.0);
     vec2 delta = posRad.xy - fragPx;
-    float dist = length(delta);
-    if (dist >= posRad.w) return vec3(0.0);
+    float distSq = dot(delta, delta);
+    float radSq = posRad.w * posRad.w;
+    if (distSq >= radSq) return vec3(0.0);
 
-    float normD = dist / posRad.w;
-    float atten = pow(max(0.0, 1.0 - normD * normD), 2.15) * min(colInt.w, 1.45);
+    float normDSq = distSq / radSq;
+    float oneMinus = max(0.0, 1.0 - normDSq);
+    float atten = oneMinus * oneMinus * min(colInt.w, 1.45);
 
     vec3 L = normalize(vec3(delta, posRad.z));
     float nDotL = max(0.0, dot(N, L));

@@ -10,6 +10,7 @@ export interface CustomActorLookup {
 
 export type SpriteSheet3DClipRole =
   | 'idle'
+  | 'idle_fidget'
   | 'idle_combat'
   | 'walk'
   | 'stealth_walk'

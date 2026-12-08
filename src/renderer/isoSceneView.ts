@@ -829,9 +829,13 @@ interface FloatingParticle {
   maxLife: number;
   color: number;
   size: number;
-  kind?: 'ember' | 'mote' | 'leaf' | 'firefly' | 'mist' | 'dust' | 'smoke' | 'moth' | 'blood' | 'blood_mist' | 'feather';
+  kind?: 'ember' | 'mote' | 'leaf' | 'firefly' | 'mist' | 'dust' | 'smoke' | 'moth' | 'blood' | 'blood_mist' | 'feather' | 'snow';
   phase?: number;
   groundZ?: number;
+  rot?: number;
+  rotSpeed?: number;
+  screenDx?: number;
+  variant?: number;
 }
 
 interface AmbientBird {
@@ -951,6 +955,7 @@ class FrameDisplayPool {
     sp.skew.set(0, 0);
     sp.rotation = 0;
     sp.anchor.set(0, 0);
+    sp.blendMode = 'normal';
     sp.visible = true;
     return sp;
   }
@@ -1167,6 +1172,12 @@ export class IsoSceneView {
   private readonly groundShadowsGraphics = new Graphics();
   private readonly sortedObjectLayer = new Container();
   private readonly lightingOverlayGraphics = new Graphics();
+  private readonly smokeLayer = new Container();
+  private smokeTextures: Texture[] = [];
+  private warmGlowTexture: Texture | null = null;
+  private snowflakeTexture: Texture | null = null;
+  private smokeSpritePool: Sprite[] = [];
+  private smokeEmitAcc = 0;
   private readonly debugOverlayContainer = new Container();
   private cachedFloorStaticKey = '';
   private cachedWaterTiles: Array<{ rx: number; ry: number; sx: number; sy: number }> = [];
@@ -1196,10 +1207,13 @@ export class IsoSceneView {
       normalBase: Texture | null;
       albedoFrames: Texture[][];
       normalFrames: Texture[][] | null;
+      /** Ratio applied when downscaling oversized 4K sheets for low-end GPU VRAM budget (1.0 = full). */
+      texDownscale: number;
     }
   >();
   private readonly spriteSheet3DLoadingKeys = new Set<string>();
   private readonly actorTotalDist = new Map<string, number>();
+  private readonly actorIdleSinceSec = new Map<string, number>();
   private readonly actorVisualDir3D = new Map<string, { dir: Direction8; stepCooldown: number }>();
   private readonly customTerrainLoading = new Set<TileTerrainType>();
   public explorationAttackMode = false;
@@ -1305,6 +1319,9 @@ export class IsoSceneView {
   private cachedArcaneProps: WorldPropEntity[] = [];
   private cachedTreeProps: WorldPropEntity[] = [];
   private cachedSmokeProps: WorldPropEntity[] = [];
+  private cachedAbyssWaterTiles: Array<{ x: number; y: number; z: number }> = [];
+  private cachedAbyssWaterMapRef: unknown = null;
+  private cachedAbyssWaterMapRev = -1;
   private readonly ambientBirds: AmbientBird[] = [];
   private ambientBirdCooldown = 2.5;
   private perchedCrows: PerchedCrow[] = [];
@@ -1490,6 +1507,7 @@ export class IsoSceneView {
       this.cursorAndPathGraphics,
       this.groundShadowsGraphics,
       this.sortedObjectLayer,
+      this.smokeLayer,
       this.lightingOverlayGraphics,
       this.debugOverlayContainer
     );
@@ -1567,6 +1585,7 @@ export class IsoSceneView {
         this.game.update(dt);
 
         if (this.game.map.id !== prevMapId) {
+          this.evictOffMap3DSpriteSheets();
           this.clearTransientSceneVfx();
           this.centerCameraOnPlayer();
           this.onUiStateChange?.();
@@ -2556,10 +2575,14 @@ export class IsoSceneView {
         // 12 walk/gallop frames + 4 living-idle frames + combat wind-up / strike / recoil poses.
         const atlas = synthesizeArticulatedActorAtlas(px, paddedW, paddedH, archetype);
         const bakePair = (frameRgba: Uint8ClampedArray): DualPbrTexturePair => {
-          const normalRGBA = synthesizeSpriteNormalMap(frameRgba, paddedW, paddedH);
+          const albedo = rgbaBufferToTexture(frameRgba, paddedW, paddedH);
+          const normalMat =
+            this.bufferMode === 'normal_map'
+              ? rgbaBufferToTexture(synthesizeSpriteNormalMap(frameRgba, paddedW, paddedH), paddedW, paddedH)
+              : albedo;
           return {
-            albedo: rgbaBufferToTexture(frameRgba, paddedW, paddedH),
-            normalMat: rgbaBufferToTexture(normalRGBA, paddedW, paddedH),
+            albedo,
+            normalMat,
             anchorX: paddedAnchorX,
             anchorY: paddedAnchorY
           };
@@ -2587,6 +2610,37 @@ export class IsoSceneView {
     img.src = url;
   }
 
+  private readonly spriteSheet3DPreloadQueue: Array<{ cacheKey: string; clip: SpriteSheet3DClipSpec }> = [];
+  private spriteSheet3DPreloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private enqueueSpriteSheet3DPreload(cacheKey: string, clip: SpriteSheet3DClipSpec): void {
+    if (
+      this.spriteSheet3DClipCache.has(cacheKey) ||
+      this.spriteSheet3DLoadingKeys.has(cacheKey) ||
+      this.spriteSheet3DPreloadQueue.some((item) => item.cacheKey === cacheKey)
+    ) {
+      return;
+    }
+    this.spriteSheet3DPreloadQueue.push({ cacheKey, clip });
+    this.pumpSpriteSheet3DPreloadQueue();
+  }
+
+  private pumpSpriteSheet3DPreloadQueue(): void {
+    if (this.spriteSheet3DPreloadTimer !== null || this.spriteSheet3DPreloadQueue.length === 0) {
+      return;
+    }
+    this.spriteSheet3DPreloadTimer = setTimeout(() => {
+      this.spriteSheet3DPreloadTimer = null;
+      const next = this.spriteSheet3DPreloadQueue.shift();
+      if (next) {
+        this.loadSpriteSheet3DClip(next.cacheKey, next.clip);
+      }
+      if (this.spriteSheet3DPreloadQueue.length > 0) {
+        this.pumpSpriteSheet3DPreloadQueue();
+      }
+    }, 95);
+  }
+
   private loadSpriteSheet3DClip(cacheKey: string, clip: SpriteSheet3DClipSpec): void {
     if (this.spriteSheet3DClipCache.has(cacheKey) || this.spriteSheet3DLoadingKeys.has(cacheKey)) {
       return;
@@ -2594,15 +2648,17 @@ export class IsoSceneView {
     if (typeof Image === 'undefined') return;
     this.spriteSheet3DLoadingKeys.add(cacheKey);
 
-    const sliceSheet = (baseTex: Texture): Texture[][] => {
+    const sliceSheet = (baseTex: Texture, scaleRatio: number): Texture[][] => {
       const dirs: Texture[][] = [];
       const dirCount = Math.max(1, clip.directions.length);
+      const cellW = clip.frameW * scaleRatio;
+      const cellH = clip.frameH * scaleRatio;
       for (let d = 0; d < dirCount; d++) {
         const frames: Texture[] = [];
         for (let f = 0; f < clip.frames; f++) {
           const row = d * clip.rowsPerDirection + Math.floor(f / clip.columns);
           const col = f % clip.columns;
-          const rect = new Rectangle(col * clip.frameW, row * clip.frameH, clip.frameW, clip.frameH);
+          const rect = new Rectangle(col * cellW, row * cellH, cellW, cellH);
           frames.push(new Texture({ source: baseTex.source, frame: rect }));
         }
         dirs.push(frames);
@@ -2614,22 +2670,65 @@ export class IsoSceneView {
       new Promise((resolve, reject) => {
         const img = new Image();
         img.crossOrigin = 'anonymous';
-        img.onload = () => resolve(img);
+        img.decoding = 'async';
+        img.onload = () => {
+          if (typeof img.decode === 'function') {
+            void img.decode().catch(() => undefined).finally(() => resolve(img));
+          } else {
+            resolve(img);
+          }
+        };
         img.onerror = () => reject(new Error(`Failed to load 3D sprite sheet: ${url}`));
         img.src = url;
       });
 
+    const uploadToGpu = (tex: Texture): void => {
+      try {
+        const renderer = this.app?.renderer as
+          | { texture?: { initSource?: (src: unknown) => void } }
+          | undefined;
+        renderer?.texture?.initSource?.(tex.source);
+      } catch {
+        // Headless / test environment without WebGL context
+      }
+    };
+
     void loadImg(clip.albedoUrl)
       .then(async (albedoImg) => {
-        const albedoBase = Texture.from(albedoImg);
-        const albedoFrames = sliceSheet(albedoBase);
+        // Downscale oversized 4096x4096 sheets off-main-thread so low-end GPUs use ~25 MB instead of 64 MB per clip
+        let scaleRatio = 1.0;
+        let texSource: HTMLImageElement | ImageBitmap = albedoImg;
+        const natW = albedoImg.naturalWidth || 0;
+        const natH = albedoImg.naturalHeight || 0;
+        const maxSheetDim = this.isMobilePerfProfile ? 2048 : 2560;
+        if (Math.max(natW, natH) > maxSheetDim && typeof createImageBitmap === 'function') {
+          scaleRatio = this.isMobilePerfProfile ? 0.5 : 0.625;
+          const rw = Math.max(64, Math.round(natW * scaleRatio));
+          const rh = Math.max(64, Math.round(natH * scaleRatio));
+          try {
+            texSource = await createImageBitmap(albedoImg, {
+              resizeWidth: rw,
+              resizeHeight: rh,
+              resizeQuality: 'high'
+            });
+          } catch {
+            scaleRatio = 1.0;
+            texSource = albedoImg;
+          }
+        }
+        const albedoBase = Texture.from(texSource);
+        uploadToGpu(albedoBase);
+        const albedoFrames = sliceSheet(albedoBase, scaleRatio);
+
+        // Normal maps are only rendered in debug 'normal_map' buffer mode; skip 50% VRAM overhead in normal gameplay!
         let normalBase: Texture | null = null;
         let normalFrames: Texture[][] | null = null;
-        if (clip.normalUrl) {
+        if (clip.normalUrl && this.bufferMode === 'normal_map') {
           try {
             const normalImg = await loadImg(clip.normalUrl);
             normalBase = Texture.from(normalImg);
-            normalFrames = sliceSheet(normalBase);
+            uploadToGpu(normalBase);
+            normalFrames = sliceSheet(normalBase, 1.0);
           } catch {
             // Optional normal map failed; albedo still renders cleanly
           }
@@ -2638,7 +2737,8 @@ export class IsoSceneView {
           albedoBase,
           normalBase,
           albedoFrames,
-          normalFrames
+          normalFrames,
+          texDownscale: scaleRatio
         });
       })
       .catch(() => {
@@ -2674,14 +2774,15 @@ export class IsoSceneView {
     if (spec.spriteSheet3D) {
       const sheetSpec = spec.spriteSheet3D;
       const isMovingNow = Boolean(actor.isMoving && actor.path && actor.path.length > 0);
+      const isPlayerActor = actor.id === this.game.player.id;
       const wantsRun =
         isMovingNow &&
-        (Boolean(actor.combat?.isHostile) ||
+        ((isPlayerActor && this.game.isPlayerRunning) ||
+          Boolean(actor.combat?.isHostile) ||
           this.game.combatState.active ||
           /galop|bieg|run/i.test(`${actor.id} ${actor.recipe?.name ?? ''}`));
 
-      const isPlayerActor = actor.id === this.game.player.id;
-      const isStealthMoving = isPlayerActor && Boolean(this.game.isStealthActive) && isMovingNow;
+      const isStealthActive = isPlayerActor && Boolean(this.game.isStealthActive);
 
       let desiredRole: SpriteSheet3DClipRole = 'idle';
       if (isDead) {
@@ -2696,7 +2797,7 @@ export class IsoSceneView {
         } else {
           desiredRole = 'attack';
         }
-      } else if (isStealthMoving && sheetSpec.clips.stealth_walk) {
+      } else if (isStealthActive && sheetSpec.clips.stealth_walk) {
         desiredRole = 'stealth_walk';
       } else if (wantsRun && sheetSpec.clips.run) {
         desiredRole = 'run';
@@ -2706,16 +2807,52 @@ export class IsoSceneView {
         desiredRole = 'idle_combat';
       }
 
+      let fidgetProgress: number | null = null;
+      let isRestlessAfk = false;
+      if (desiredRole !== 'idle') {
+        this.actorIdleSinceSec.set(actor.id, this.elapsedSeconds);
+      } else if (sheetSpec.clips.idle_fidget) {
+        if (!this.actorIdleSinceSec.has(actor.id)) {
+          this.actorIdleSinceSec.set(actor.id, this.elapsedSeconds);
+        }
+        const idleDur = Math.max(0, this.elapsedSeconds - (this.actorIdleSinceSec.get(actor.id) ?? this.elapsedSeconds));
+        const fidgetClip = sheetSpec.clips.idle_fidget;
+        const gentleDur = Math.max(1.8, fidgetClip.frames / Math.max(1, fidgetClip.fps));
+        if (idleDur >= 180) {
+          desiredRole = 'idle_fidget';
+          isRestlessAfk = true;
+        } else if (idleDur >= 5) {
+          const cyclePos = (idleDur - 5) % (10 + gentleDur);
+          if (cyclePos < gentleDur) {
+            desiredRole = 'idle_fidget';
+            fidgetProgress = Math.min(0.999, cyclePos / gentleDur);
+          }
+        }
+      }
+
       const clip =
         sheetSpec.clips[desiredRole] ??
         sheetSpec.clips.walk ??
         sheetSpec.clips.idle;
 
-      // Kick off preloading for all configured clips on first sight so transitions are instant
-      for (const roleClip of Object.values(sheetSpec.clips)) {
-        if (roleClip) {
-          this.loadSpriteSheet3DClip(roleClip.albedoUrl, roleClip);
+      // Load the active clip immediately; stagger secondary clips 1-by-1 in background so startup never hitches.
+      // For non-player NPCs outside combat, only preload idle/walk to keep VRAM tiny in crowded 3D hubs!
+      if (clip) {
+        this.loadSpriteSheet3DClip(clip.albedoUrl, clip);
+      }
+      const inCombat = this.game.combatState.active;
+      for (const [roleKey, roleClip] of Object.entries(sheetSpec.clips)) {
+        if (!roleClip || roleClip === clip) continue;
+        if (
+          !isPlayerActor &&
+          !inCombat &&
+          roleKey !== 'idle' &&
+          roleKey !== 'walk' &&
+          roleKey !== 'idle_fidget'
+        ) {
+          continue;
         }
+        this.enqueueSpriteSheet3DPreload(roleClip.albedoUrl, roleClip);
       }
 
       if (clip) {
@@ -2762,6 +2899,9 @@ export class IsoSceneView {
             const maxT = actor.attackAnimMaxTimer || 0.833;
             const progress = Math.min(1, Math.max(0, 1 - actor.attackAnimTimer / maxT));
             frameIdx = Math.min(frameCount - 1, Math.floor(progress * frameCount));
+          } else if (desiredRole === 'stealth_walk' && !isMovingNow) {
+            // Immediately crouch in place when stealth is toggled on (even before moving)
+            frameIdx = 0;
           } else if (desiredRole === 'walk' || desiredRole === 'stealth_walk' || desiredRole === 'run') {
             // Distance-locked 3D gait phase: eliminates foot-sliding / ice-skating at any move speed!
             const totalDist = this.actorTotalDist.get(actor.id) ?? 0;
@@ -2773,6 +2913,13 @@ export class IsoSceneView {
                   : (sheetSpec.walkTilesPerCycle ?? 0.68);
             const phase = (totalDist / tilesPerCycle) % 1;
             frameIdx = ((Math.floor(phase * frameCount) % frameCount) + frameCount) % frameCount;
+          } else if (desiredRole === 'idle_fidget' && fidgetProgress !== null) {
+            frameIdx = Math.min(frameCount - 1, Math.floor(fidgetProgress * frameCount));
+          } else if (desiredRole === 'idle_fidget' && isRestlessAfk) {
+            const restlessFps = Math.max(18, clip.fps * 2.2);
+            frameIdx =
+              ((Math.floor(this.elapsedSeconds * restlessFps) % frameCount) + frameCount) %
+              frameCount;
           } else {
             const seedOffset = (actor.id.charCodeAt(actor.id.length - 1) || 0) * 0.29;
             frameIdx =
@@ -2791,7 +2938,7 @@ export class IsoSceneView {
               anchorY: dirAnchorY
             },
             mirrorX: false,
-            texScale: sheetSpec.frameScale,
+            texScale: sheetSpec.frameScale / (loadedClip.texDownscale || 1),
             isNative3D: true
           };
         }
@@ -2903,39 +3050,53 @@ export class IsoSceneView {
           ctx.drawImage(img, 0, 0, targetW, targetH);
         }
 
-        const imgData = ctx.getImageData(0, 0, targetW, targetH);
-        const px = imgData.data;
+        let albedoTex: Texture;
+        let normalTex: Texture;
+        if (spec.keyOutWhiteBackground === false && this.bufferMode !== 'normal_map') {
+          // Fast zero-readback path for pre-baked transparent WebP props (avoids main-thread getImageData + Sobel!)
+          albedoTex = Texture.from(canvas);
+          normalTex = albedoTex;
+        } else {
+          const imgData = ctx.getImageData(0, 0, targetW, targetH);
+          const px = imgData.data;
+          albedoTex = rgbaBufferToTexture(px, targetW, targetH);
 
-        // Synthesize lightweight Sobel luminance normal map for dynamic PBR torch/daylight lighting
-        const normalRGBA = new Uint8ClampedArray(targetW * targetH * 4);
-        const lum = new Float32Array(targetW * targetH);
-        for (let i = 0; i < targetW * targetH; i++) {
-          lum[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
-        }
-        for (let y = 0; y < targetH; y++) {
-          for (let x = 0; x < targetW; x++) {
-            const i = y * targetW + x;
-            const i4 = i * 4;
-            if (px[i4 + 3] < 10) {
-              normalRGBA[i4 + 3] = 0;
-              continue;
+          if (this.bufferMode === 'normal_map') {
+            // Synthesize lightweight Sobel luminance normal map only when normal_map debug buffer is active
+            const normalRGBA = new Uint8ClampedArray(targetW * targetH * 4);
+            const lum = new Float32Array(targetW * targetH);
+            for (let i = 0; i < targetW * targetH; i++) {
+              lum[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
             }
-            const lL = lum[y * targetW + Math.max(0, x - 1)];
-            const lR = lum[y * targetW + Math.min(targetW - 1, x + 1)];
-            const lU = lum[Math.max(0, y - 1) * targetW + x];
-            const lD = lum[Math.min(targetH - 1, y + 1) * targetW + x];
-            const nx = Math.max(-1, Math.min(1, (lL - lR) * 2.2));
-            const ny = Math.max(-1, Math.min(1, (lU - lD) * 2.2 - 0.18));
-            normalRGBA[i4] = Math.round((nx * 0.5 + 0.5) * 255);
-            normalRGBA[i4 + 1] = Math.round((ny * 0.5 + 0.5) * 255);
-            normalRGBA[i4 + 2] = 205;
-            normalRGBA[i4 + 3] = px[i4 + 3];
+            for (let y = 0; y < targetH; y++) {
+              for (let x = 0; x < targetW; x++) {
+                const i = y * targetW + x;
+                const i4 = i * 4;
+                if (px[i4 + 3] < 10) {
+                  normalRGBA[i4 + 3] = 0;
+                  continue;
+                }
+                const lL = lum[y * targetW + Math.max(0, x - 1)];
+                const lR = lum[y * targetW + Math.min(targetW - 1, x + 1)];
+                const lU = lum[Math.max(0, y - 1) * targetW + x];
+                const lD = lum[Math.min(targetH - 1, y + 1) * targetW + x];
+                const nx = Math.max(-1, Math.min(1, (lL - lR) * 2.2));
+                const ny = Math.max(-1, Math.min(1, (lU - lD) * 2.2 - 0.18));
+                normalRGBA[i4] = Math.round((nx * 0.5 + 0.5) * 255);
+                normalRGBA[i4 + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+                normalRGBA[i4 + 2] = 205;
+                normalRGBA[i4 + 3] = px[i4 + 3];
+              }
+            }
+            normalTex = rgbaBufferToTexture(normalRGBA, targetW, targetH);
+          } else {
+            normalTex = albedoTex;
           }
         }
 
         const pair: DualPbrTexturePair = {
-          albedo: rgbaBufferToTexture(px, targetW, targetH),
-          normalMat: rgbaBufferToTexture(normalRGBA, targetW, targetH),
+          albedo: albedoTex,
+          normalMat: normalTex,
           anchorX: spec.anchorX ?? 0.5,
           anchorY: spec.anchorY ?? 0.86,
           allowMirrorX: spec.allowMirrorX
@@ -2982,6 +3143,50 @@ export class IsoSceneView {
     return pair;
   }
 
+  /**
+   * Frees GPU VRAM of 3D actor sprite sheets that belong only to NPCs from previous maps
+   * (always retains the player hero and any actors present on the current map).
+   */
+  private evictOffMap3DSpriteSheets(): void {
+    if (this.spriteSheet3DClipCache.size === 0) return;
+    const keepUrls = new Set<string>();
+    const actors = [this.game.player, ...this.game.npcs];
+    for (const actor of actors) {
+      const spec = resolveCustomActorSprite({
+        id: actor.id,
+        name: actor.recipe?.name,
+        title: actor.recipe?.title,
+        isPlayer: actor.id === this.game.player.id,
+        mainHand: actor.recipe?.equipment?.mainHand ?? undefined
+      });
+      if (spec?.spriteSheet3D) {
+        for (const c of Object.values(spec.spriteSheet3D.clips)) {
+          if (c) keepUrls.add(c.albedoUrl);
+        }
+      }
+    }
+    // Also drop queued preloads for off-map actors
+    for (let i = this.spriteSheet3DPreloadQueue.length - 1; i >= 0; i -= 1) {
+      if (!keepUrls.has(this.spriteSheet3DPreloadQueue[i].cacheKey)) {
+        this.spriteSheet3DPreloadQueue.splice(i, 1);
+      }
+    }
+    for (const [key, entry] of this.spriteSheet3DClipCache.entries()) {
+      if (keepUrls.has(key)) continue;
+      for (const dir of entry.albedoFrames) {
+        for (const t of dir) t.destroy(false);
+      }
+      entry.albedoBase.destroy(true);
+      if (entry.normalFrames) {
+        for (const dir of entry.normalFrames) {
+          for (const t of dir) t.destroy(false);
+        }
+      }
+      entry.normalBase?.destroy(true);
+      this.spriteSheet3DClipCache.delete(key);
+    }
+  }
+
   private clearCachedTextures(): void {
     for (const pair of this.tileTextureCache.values()) {
       pair.albedo.destroy(true);
@@ -3009,7 +3214,7 @@ export class IsoSceneView {
 
     for (const pair of this.customPropImageCache.values()) {
       pair.albedo.destroy(true);
-      pair.normalMat.destroy(true);
+      if (pair.normalMat !== pair.albedo) pair.normalMat.destroy(true);
     }
     this.customPropImageCache.clear();
     this.customPropLoadingUrls.clear();
@@ -3026,7 +3231,7 @@ export class IsoSceneView {
         if (seen.has(pair)) continue;
         seen.add(pair);
         pair.albedo.destroy(true);
-        pair.normalMat.destroy(true);
+        if (pair.normalMat !== pair.albedo) pair.normalMat.destroy(true);
       }
     }
     this.customActorImageCache.clear();
@@ -3056,6 +3261,10 @@ export class IsoSceneView {
 
   private clearTransientSceneVfx(): void {
     this.particles.length = 0;
+    this.smokeEmitAcc = 0;
+    for (const sp of this.smokeSpritePool) {
+      sp.visible = false;
+    }
     this.ambientBirds.length = 0;
     this.ambientBirdCooldown = 2.5;
     this.perchedCrows.length = 0;
@@ -3075,6 +3284,7 @@ export class IsoSceneView {
     this.knownOpenChestIds.clear();
     this.deathCollapseTimers.clear();
     this.actorTotalDist.clear();
+    this.actorIdleSinceSec.clear();
     this.actorVisualDir3D.clear();
     this.dodgeTimers.clear();
     this.lastActorPos.clear();
@@ -3104,6 +3314,11 @@ export class IsoSceneView {
 
   public destroy(): void {
     this.isDestroyed = true;
+    if (this.spriteSheet3DPreloadTimer !== null) {
+      clearTimeout(this.spriteSheet3DPreloadTimer);
+      this.spriteSheet3DPreloadTimer = null;
+    }
+    this.spriteSheet3DPreloadQueue.length = 0;
     this.unsubscribeCombatAttack?.();
     this.unsubscribeCombatAttack = null;
     this.inputAbortController?.abort();
@@ -3117,6 +3332,22 @@ export class IsoSceneView {
     }
     this.characterTextureCache.clear();
     this.displayPool.destroy();
+    for (const sp of this.smokeSpritePool) {
+      if (!sp.destroyed) sp.destroy();
+    }
+    this.smokeSpritePool.length = 0;
+    for (const tex of this.smokeTextures) {
+      tex.destroy(true);
+    }
+    this.smokeTextures.length = 0;
+    if (this.warmGlowTexture) {
+      this.warmGlowTexture.destroy(true);
+      this.warmGlowTexture = null;
+    }
+    if (this.snowflakeTexture) {
+      this.snowflakeTexture.destroy(true);
+      this.snowflakeTexture = null;
+    }
 
     if (this.postFilter) {
       this.postFilter.destroy();
@@ -3283,7 +3514,16 @@ export class IsoSceneView {
       return { propId: bestProp?.id };
     };
 
-    const executePrimaryInteractAt = (clientX: number, clientY: number, isTouch = false): void => {
+    let lastLeftClickMs = 0;
+    let lastLeftClickX = 0;
+    let lastLeftClickY = 0;
+
+    const executePrimaryInteractAt = (
+      clientX: number,
+      clientY: number,
+      isTouch = false,
+      isDoubleClick = false
+    ): void => {
       this.isManualCameraPanning = false;
       this.updateHoveredTileFromPointer(clientX, clientY);
       const touchFallback =
@@ -3377,7 +3617,7 @@ export class IsoSceneView {
       }
 
       if (!this.hoveredWorldTile) return;
-      this.game.commandPlayerMoveTo(x, y);
+      this.game.commandPlayerMoveTo(x, y, isDoubleClick);
     };
 
     this.touchCombatExecutor = (cx, cy) => executePrimaryInteractAt(cx, cy, true);
@@ -3443,7 +3683,14 @@ export class IsoSceneView {
       }
 
       if (e.button === 0) {
-        executePrimaryInteractAt(e.clientX, e.clientY);
+        const now = performance.now();
+        const isDoubleClick =
+          now - lastLeftClickMs <= 360 &&
+          Math.hypot(e.clientX - lastLeftClickX, e.clientY - lastLeftClickY) <= 40;
+        lastLeftClickMs = isDoubleClick ? 0 : now;
+        lastLeftClickX = e.clientX;
+        lastLeftClickY = e.clientY;
+        executePrimaryInteractAt(e.clientX, e.clientY, false, isDoubleClick);
       }
     }, { signal });
 
@@ -3937,9 +4184,8 @@ export class IsoSceneView {
   }
 
   private updateParticles(dt: number): void {
-    // Spawn atmospheric crackling embers, sparks, ethereal motes, and everyday time-of-day ambient
-    const maxParticles = this.isMobilePerfProfile ? 45 : 150;
-    if (!this.reducedMotion && this.particles.length < maxParticles && Math.random() < 0.75) {
+    // Dedicated continuous painterly chimney & campfire smoke plume emitter
+    if (!this.reducedMotion) {
       if (
         this.cachedParticleMapRef !== this.game.map ||
         this.cachedParticlePropsLen !== this.game.map.props.length
@@ -3962,40 +4208,87 @@ export class IsoSceneView {
         this.cachedIsOutdoor = isOutdoorMap(this.game.map);
       }
 
+      const smokeInterval = this.isMobilePerfProfile ? 0.42 : 0.24;
+      this.smokeEmitAcc += dt;
+      if (this.cachedSmokeProps.length > 0 && this.smokeEmitAcc >= smokeInterval) {
+        this.smokeEmitAcc = Math.min(smokeInterval, this.smokeEmitAcc - smokeInterval);
+        const smokeBudget = this.isMobilePerfProfile ? 36 : 110;
+        let currentSmoke = 0;
+        for (const p of this.particles) {
+          if (p.kind === 'smoke') currentSmoke += 1;
+        }
+        const breezeAngle = 0.28 + Math.sin(this.elapsedSeconds * 0.17) * 0.22;
+        const breezeVx = Math.cos(breezeAngle) * 0.28;
+        const breezeVy = Math.sin(breezeAngle) * -0.14;
+        const smokeColor =
+          this.timeOfDay === 'noc'
+            ? 0x6b7688
+            : this.timeOfDay === 'swit' || this.timeOfDay === 'zmierzch'
+              ? 0xc9b9a9
+              : 0xcfcfca;
+
+        for (const sp of this.cachedSmokeProps) {
+          if (currentSmoke >= smokeBudget) break;
+          if (!isSmokeEmittingProp(sp)) continue;
+          const isCampfire = sp.kind === 'campfire';
+          // Anchor on the true footprint center (matches 1x1, 2x1, 2x2, 3x2, 4x2 buildings!)
+          const centerX = sp.x + (sp.sizeX ?? 1) * 0.5;
+          const centerY = sp.y + (sp.sizeY ?? 1) * 0.5;
+          this.particles.push({
+            x: centerX + (Math.random() - 0.5) * (isCampfire ? 0.14 : 0.08),
+            y: centerY + (Math.random() - 0.5) * (isCampfire ? 0.14 : 0.08),
+            // chata_lesna.webp stone chimney mouth sits ~151px above prop anchor (151 / 24 = 6.29)
+            z: sp.z + (isCampfire ? 0.56 : 6.28),
+            vx: breezeVx + (Math.random() - 0.5) * 0.06,
+            vy: breezeVy + (Math.random() - 0.5) * 0.05,
+            vz: isCampfire ? 0.46 + Math.random() * 0.18 : 0.56 + Math.random() * 0.2,
+            life: 0,
+            maxLife: isCampfire ? 2.8 + Math.random() * 1.2 : 4.2 + Math.random() * 1.6,
+            color: isCampfire && this.timeOfDay === 'noc' ? 0x8f7d72 : smokeColor,
+            size: isCampfire ? 18 + Math.random() * 7 : 22 + Math.random() * 9,
+            kind: 'smoke',
+            phase: Math.random() * Math.PI * 2,
+            rot: Math.random() * Math.PI * 2,
+            rotSpeed: (Math.random() - 0.5) * 0.45,
+            screenDx: isCampfire ? 0 : 7,
+            variant: Math.floor(Math.random() * 3)
+          });
+          currentSmoke += 1;
+        }
+      }
+    }
+
+    // Spawn restrained, atmospheric ambient particles (strict per-kind caps for a clean, readable Slavic CRPG view)
+    const maxParticles = this.isMobilePerfProfile ? 55 : 165;
+    if (!this.reducedMotion && this.particles.length < maxParticles && Math.random() < 0.28) {
       const fireProps = this.cachedFireProps;
-      const arcaneProps = this.cachedArcaneProps;
       const treeProps = this.cachedTreeProps;
-      const smokeProps = this.cachedSmokeProps;
       const px = this.game.player.x;
       const py = this.game.player.y;
       const mapW = this.game.map.width;
       const mapH = this.game.map.height;
 
+      let leafCount = 0;
+      let emberCount = 0;
+      let fireflyCount = 0;
+      let mothCount = 0;
+      let mistCount = 0;
+      let dustCount = 0;
+      for (const existing of this.particles) {
+        if (existing.kind === 'leaf') leafCount += 1;
+        else if (existing.kind === 'ember') emberCount += 1;
+        else if (existing.kind === 'firefly') fireflyCount += 1;
+        else if (existing.kind === 'moth') mothCount += 1;
+        else if (existing.kind === 'mist') mistCount += 1;
+        else if (existing.kind === 'dust') dustCount += 1;
+      }
+
       const roll = Math.random();
-      if (smokeProps.length > 0 && roll < 0.14) {
-        // Soft hearth & chimney smoke rising gently from cottages, taverns, smithies, and lit campfires
-        const sp = smokeProps[Math.floor(Math.random() * smokeProps.length)];
-        if (isSmokeEmittingProp(sp)) {
-          const isCampfire = sp.kind === 'campfire';
-          this.particles.push({
-            x: sp.x + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.25 : 0.4),
-            y: sp.y + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.25 : 0.4),
-            z: sp.z + (isCampfire ? 0.55 : 2.95),
-            vx: 0.12 + Math.random() * 0.14,
-            vy: -0.05 + (Math.random() - 0.5) * 0.08,
-            vz: 0.42 + Math.random() * 0.24,
-            life: 0,
-            maxLife: 3.0 + Math.random() * 1.8,
-            color: isCampfire ? 0xcbd5e1 : 0xd6d3d1,
-            size: isCampfire ? 5.5 + Math.random() * 3.0 : 7.5 + Math.random() * 4.5,
-            kind: 'smoke',
-            phase: Math.random() * Math.PI * 2
-          });
-        }
-      } else if (
+      if (
         fireProps.length > 0 &&
+        mothCount < 5 &&
         shouldSpawnNocturnalMoths(this.timeOfDay, this.game.activeWeather) &&
-        roll < 0.24
+        roll < 0.12
       ) {
         // Tiny nocturnal moths fluttering softly around lit campfires & torches
         const fp = fireProps[Math.floor(Math.random() * fireProps.length)];
@@ -4006,83 +4299,70 @@ export class IsoSceneView {
             x: fp.x + 0.5 + Math.cos(ang) * rad,
             y: fp.y + 0.5 + Math.sin(ang) * rad,
             z: fp.z + (fp.kind === 'campfire' ? 0.65 : 2.35) + (Math.random() - 0.5) * 0.3,
-            vx: (Math.random() - 0.5) * 0.45,
-            vy: (Math.random() - 0.5) * 0.45,
-            vz: (Math.random() - 0.5) * 0.18,
+            vx: (Math.random() - 0.5) * 0.4,
+            vy: (Math.random() - 0.5) * 0.4,
+            vz: (Math.random() - 0.5) * 0.16,
             life: 0,
-            maxLife: 2.0 + Math.random() * 1.8,
+            maxLife: 2.2 + Math.random() * 1.6,
             color: 0xfef3c7,
-            size: 1.5 + Math.random() * 0.7,
+            size: 1.3 + Math.random() * 0.5,
             kind: 'moth',
             phase: Math.random() * Math.PI * 2
           });
         }
-      } else if (fireProps.length > 0 && roll < 0.44) {
-        // Crackling sparks & embers rising from campfires / torches
+      } else if (fireProps.length > 0 && emberCount < 10 && roll < 0.38) {
+        // Delicate crackling sparks rising ONLY from lit campfires & torches
         const p = fireProps[Math.floor(Math.random() * fireProps.length)];
         if (p.isOpen) {
           const isCampfire = p.kind === 'campfire';
-          const sparkColors = [0xffe066, 0xffa726, 0xff7043, 0xff3d00];
+          const sparkColors = [0xffd166, 0xff9f1c, 0xf77f00, 0xe85d04];
           this.particles.push({
-            x: p.x + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.45 : 0.22),
-            y: p.y + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.45 : 0.22),
-            z: p.z + (isCampfire ? 0.35 : 2.55),
-            vx: (Math.random() - 0.5) * 0.35,
-            vy: (Math.random() - 0.5) * 0.35,
-            vz: 0.85 + Math.random() * 0.75,
+            x: p.x + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.35 : 0.16),
+            y: p.y + 0.5 + (Math.random() - 0.5) * (isCampfire ? 0.35 : 0.16),
+            z: p.z + (isCampfire ? 0.35 : 2.5),
+            vx: (Math.random() - 0.5) * 0.28,
+            vy: (Math.random() - 0.5) * 0.28,
+            vz: 0.75 + Math.random() * 0.65,
             life: 0,
-            maxLife: 0.8 + Math.random() * 0.85,
+            maxLife: 0.7 + Math.random() * 0.7,
             color: sparkColors[Math.floor(Math.random() * sparkColors.length)],
-            size: 1.6 + Math.random() * 1.4,
+            size: 1.0 + Math.random() * 0.6,
             kind: 'ember'
           });
         }
-      } else if (arcaneProps.length > 0 && roll < 0.54) {
-        // Floating ethereal motes around arcane crystals & ancient shrines
-        const p = arcaneProps[Math.floor(Math.random() * arcaneProps.length)];
-        const moteColors = [0x58e6ff, 0x80d8ff, 0xce93d8, 0x69f0ae];
-        this.particles.push({
-          x: p.x + 0.5 + (Math.random() - 0.5) * 0.5,
-          y: p.y + 0.5 + (Math.random() - 0.5) * 0.5,
-          z: p.z + 0.3 + Math.random() * 0.8,
-          vx: (Math.random() - 0.5) * 0.16,
-          vy: (Math.random() - 0.5) * 0.16,
-          vz: 0.3 + Math.random() * 0.35,
-          life: 0,
-          maxLife: 1.6 + Math.random() * 1.2,
-          color: moteColors[Math.floor(Math.random() * moteColors.length)],
-          size: 2.2 + Math.random() * 1.5,
-          kind: 'mote'
-        });
       } else if (
         this.cachedIsOutdoor &&
         treeProps.length > 0 &&
-        (this.timeOfDay === 'dzien' || this.timeOfDay === 'swit') &&
-        roll < 0.78
+        leafCount < (this.isMobilePerfProfile ? 4 : 7) &&
+        (this.timeOfDay === 'dzien' || this.timeOfDay === 'swit' || this.timeOfDay === 'zmierzch') &&
+        roll < 0.56
       ) {
-        // Gently drifting autumn birch/pine leaves falling from tree canopies
+        // Solitary autumn birch/oak leaves drifting lazily from tree canopies (never cluttered)
         const t = treeProps[Math.floor(Math.random() * treeProps.length)];
-        const leafColors = [0xc9963b, 0xa86f2c, 0x7d8a3c, 0xb87d34];
+        const leafColors = [0xc28a36, 0x9e5f24, 0x738234, 0xad6d2b];
         this.particles.push({
-          x: t.x + 0.5 + (Math.random() - 0.5) * 1.6,
-          y: t.y + 0.5 + (Math.random() - 0.5) * 1.6,
-          z: t.z + 1.8 + Math.random() * 1.1,
-          vx: 0.22 + Math.random() * 0.18,
-          vy: 0.08 + (Math.random() - 0.5) * 0.16,
-          vz: -(0.34 + Math.random() * 0.22),
+          x: t.x + 0.5 + (Math.random() - 0.5) * 1.4,
+          y: t.y + 0.5 + (Math.random() - 0.5) * 1.4,
+          z: t.z + 2.0 + Math.random() * 1.1,
+          vx: 0.24 + Math.random() * 0.18,
+          vy: 0.06 + (Math.random() - 0.5) * 0.14,
+          vz: -(0.32 + Math.random() * 0.18),
           life: 0,
-          maxLife: 3.4 + Math.random() * 2.2,
+          maxLife: 4.0 + Math.random() * 2.2,
           color: leafColors[Math.floor(Math.random() * leafColors.length)],
-          size: 2.4 + Math.random() * 1.2,
+          size: 3.6 + Math.random() * 1.4,
           kind: 'leaf',
-          phase: Math.random() * Math.PI * 2
+          phase: Math.random() * Math.PI * 2,
+          rot: Math.random() * Math.PI * 2,
+          rotSpeed: (Math.random() - 0.5) * 2.6
         });
       } else if (
         this.cachedIsOutdoor &&
+        fireflyCount < 8 &&
         (this.timeOfDay === 'zmierzch' || this.timeOfDay === 'noc') &&
-        roll < 0.84
+        roll < 0.7
       ) {
-        // Warm golden-lime fireflies bobbing lazily at dusk & night
+        // Sparse, delicate warm fireflies bobbing lazily at dusk & night
         const fx = Math.max(1, Math.min(mapW - 2, px + (Math.random() - 0.5) * 14));
         const fy = Math.max(1, Math.min(mapH - 2, py + (Math.random() - 0.5) * 14));
         const fz = this.game.map.tiles[Math.floor(fy)]?.[Math.floor(fx)]?.z ?? 0;
@@ -4091,17 +4371,17 @@ export class IsoSceneView {
           x: fx,
           y: fy,
           z: fz + 0.35 + Math.random() * 0.85,
-          vx: (Math.random() - 0.5) * 0.32,
-          vy: (Math.random() - 0.5) * 0.32,
-          vz: (Math.random() - 0.5) * 0.12,
+          vx: (Math.random() - 0.5) * 0.26,
+          vy: (Math.random() - 0.5) * 0.26,
+          vz: (Math.random() - 0.5) * 0.1,
           life: 0,
-          maxLife: 3.2 + Math.random() * 2.6,
+          maxLife: 3.5 + Math.random() * 2.5,
           color: fireflyColors[Math.floor(Math.random() * fireflyColors.length)],
-          size: 2.2 + Math.random() * 1.1,
+          size: 1.3 + Math.random() * 0.5,
           kind: 'firefly',
           phase: Math.random() * Math.PI * 2
         });
-      } else if (this.cachedIsOutdoor && this.timeOfDay === 'swit' && roll < 0.9) {
+      } else if (this.cachedIsOutdoor && mistCount < 10 && this.timeOfDay === 'swit' && roll < 0.8) {
         // Subtle low-lying dawn ground mist wisps
         const mx = Math.max(1, Math.min(mapW - 2, px + (Math.random() - 0.5) * 16));
         const my = Math.max(1, Math.min(mapH - 2, py + (Math.random() - 0.5) * 16));
@@ -4110,18 +4390,19 @@ export class IsoSceneView {
           x: mx,
           y: my,
           z: mz + 0.18,
-          vx: 0.25 + Math.random() * 0.15,
+          vx: 0.22 + Math.random() * 0.14,
           vy: (Math.random() - 0.5) * 0.08,
           vz: 0.02,
           life: 0,
-          maxLife: 5.0 + Math.random() * 2.5,
+          maxLife: 5.5 + Math.random() * 2.5,
           color: 0xdbeafe,
-          size: 26 + Math.random() * 18,
+          size: 26 + Math.random() * 16,
           kind: 'mist',
-          phase: Math.random() * Math.PI * 2
+          phase: Math.random() * Math.PI * 2,
+          variant: Math.floor(Math.random() * 3)
         });
-      } else if (!this.cachedIsOutdoor && roll < 0.82) {
-        // Subtle subterranean dust motes in crypts & mines
+      } else if (!this.cachedIsOutdoor && dustCount < 12 && roll < 0.72) {
+        // Subtle subterranean dust specks in crypts & mines
         const dx = Math.max(1, Math.min(mapW - 2, px + (Math.random() - 0.5) * 12));
         const dy = Math.max(1, Math.min(mapH - 2, py + (Math.random() - 0.5) * 12));
         const dz = this.game.map.tiles[Math.floor(dy)]?.[Math.floor(dx)]?.z ?? 0;
@@ -4129,35 +4410,16 @@ export class IsoSceneView {
           x: dx,
           y: dy,
           z: dz + 0.4 + Math.random() * 1.4,
-          vx: (Math.random() - 0.5) * 0.12,
-          vy: (Math.random() - 0.5) * 0.12,
-          vz: 0.04 + (Math.random() - 0.5) * 0.08,
+          vx: (Math.random() - 0.5) * 0.1,
+          vy: (Math.random() - 0.5) * 0.1,
+          vz: 0.03 + (Math.random() - 0.5) * 0.06,
           life: 0,
-          maxLife: 4.0 + Math.random() * 2.5,
+          maxLife: 4.2 + Math.random() * 2.5,
           color: 0xcbd5e1,
-          size: 1.5 + Math.random() * 0.9,
+          size: 1.0 + Math.random() * 0.4,
           kind: 'dust',
           phase: Math.random() * Math.PI * 2
         });
-      } else {
-        const enabledLights = this.game.map.lights.filter((l) => l.enabled);
-        if (enabledLights.length > 0) {
-          const l = enabledLights[Math.floor(Math.random() * enabledLights.length)];
-          const isCyan = l.color.b > l.color.r;
-          this.particles.push({
-            x: l.x + 0.5 + (Math.random() - 0.5) * 0.35,
-            y: l.y + 0.5 + (Math.random() - 0.5) * 0.35,
-            z: l.z + 0.1,
-            vx: (Math.random() - 0.5) * 0.25,
-            vy: (Math.random() - 0.5) * 0.25,
-            vz: 0.55 + Math.random() * 0.5,
-            life: 0,
-            maxLife: 1.2 + Math.random() * 1.1,
-            color: isCyan ? 0x58e6ff : 0xffb347,
-            size: isCyan ? 2.6 : 2.2,
-            kind: 'ember'
-          });
-        }
       }
     }
 
@@ -4169,10 +4431,11 @@ export class IsoSceneView {
         continue;
       }
       if (p.kind === 'leaf') {
-        const ph = (p.phase ?? 0) + p.life * 2.6;
-        p.x += (p.vx + Math.sin(ph) * 0.28) * dt;
-        p.y += (p.vy + Math.cos(ph * 0.8) * 0.18) * dt;
+        const ph = (p.phase ?? 0) + p.life * 2.4;
+        p.x += (p.vx + Math.sin(ph) * 0.32) * dt;
+        p.y += (p.vy + Math.cos(ph * 0.75) * 0.18) * dt;
         p.z = Math.max(0.05, p.z + p.vz * dt);
+        p.rot = (p.rot ?? 0) + (p.rotSpeed ?? 1.4) * dt;
       } else if (p.kind === 'firefly') {
         const ph = (p.phase ?? 0) + p.life * 2.1;
         p.x += (p.vx + Math.sin(ph) * 0.22) * dt;
@@ -4183,10 +4446,14 @@ export class IsoSceneView {
         p.y += p.vy * dt;
         p.z += p.vz * dt;
       } else if (p.kind === 'smoke') {
-        const ph = (p.phase ?? 0) + p.life * 1.3;
-        p.x += (p.vx + Math.sin(ph) * 0.14) * dt;
-        p.y += (p.vy + Math.cos(ph * 0.85) * 0.08) * dt;
-        p.z += p.vz * dt;
+        const lifeRatio = Math.min(1, p.life / Math.max(0.1, p.maxLife));
+        const ph = (p.phase ?? 0) + p.life * 1.15;
+        // Smoke curls more freely and slows its vertical rise as it cools and disperses into the breeze
+        const windBoost = 1 + lifeRatio * 1.45;
+        p.x += (p.vx * windBoost + Math.sin(ph) * (0.09 + lifeRatio * 0.14)) * dt;
+        p.y += (p.vy * windBoost + Math.cos(ph * 0.8) * (0.06 + lifeRatio * 0.08)) * dt;
+        p.z += p.vz * (1 - lifeRatio * 0.35) * dt;
+        p.rot = (p.rot ?? 0) + (p.rotSpeed ?? 0.2) * dt;
       } else if (p.kind === 'blood') {
         // Real ballistic arc with gravity & air drag — droplets arc cleanly across torso and drop to ground
         const drag = Math.max(0, 1 - 1.5 * dt);
@@ -5273,18 +5540,28 @@ export class IsoSceneView {
     const minLocalY = (-this.cameraOffsetY - cullPad) / Math.max(0.25, this.zoom);
     const maxLocalY = (viewH - this.cameraOffsetY + cullPad) / Math.max(0.25, this.zoom);
 
-    // Subtle animated water ripples & daylight/moonlight reflections on abyss_water tiles
+    // Subtle animated water ripples & daylight/moonlight reflections on abyss_water tiles (cached per map!)
     if (this.bufferMode === 'final_pbr' && !this.reducedMotion) {
-      const waterGfx = this.groundShadowsGraphics;
-      const shimmerCol = this.game.ambientLightIntensity >= 0.48 ? 0xe0f2fe : 0x93c5fd;
-      const tWater = this.elapsedSeconds;
-      for (let ty = 0; ty < mapH; ty++) {
-        const row = this.game.map.tiles[ty];
-        for (let tx = 0; tx < mapW; tx++) {
-          const tile = row[tx];
-          if (tile.terrain !== 'abyss_water') continue;
-          const rotW = toRotatedContinuous(tx + 0.5, ty + 0.5, mapW, mapH, this.rotation);
-          const scrW = gridToScreen(rotW.rx, rotW.ry, tile.z);
+      if (this.cachedAbyssWaterMapRef !== this.game.map || this.cachedAbyssWaterMapRev !== this.game.mapRevision) {
+        this.cachedAbyssWaterMapRef = this.game.map;
+        this.cachedAbyssWaterMapRev = this.game.mapRevision;
+        this.cachedAbyssWaterTiles = [];
+        for (let ty = 0; ty < mapH; ty++) {
+          const row = this.game.map.tiles[ty];
+          for (let tx = 0; tx < mapW; tx++) {
+            if (row[tx]?.terrain === 'abyss_water') {
+              this.cachedAbyssWaterTiles.push({ x: tx, y: ty, z: row[tx].z });
+            }
+          }
+        }
+      }
+      if (this.cachedAbyssWaterTiles.length > 0) {
+        const waterGfx = this.groundShadowsGraphics;
+        const shimmerCol = this.game.ambientLightIntensity >= 0.48 ? 0xe0f2fe : 0x93c5fd;
+        const tWater = this.elapsedSeconds;
+        for (const wt of this.cachedAbyssWaterTiles) {
+          const rotW = toRotatedContinuous(wt.x + 0.5, wt.y + 0.5, mapW, mapH, this.rotation);
+          const scrW = gridToScreen(rotW.rx, rotW.ry, wt.z);
           if (
             scrW.x < minLocalX - 64 ||
             scrW.x > maxLocalX + 64 ||
@@ -5293,7 +5570,7 @@ export class IsoSceneView {
           ) {
             continue;
           }
-          const phase = tx * 1.37 + ty * 2.13;
+          const phase = wt.x * 1.37 + wt.y * 2.13;
           const wave1 = Math.sin(tWater * 1.45 + phase);
           const wave2 = Math.cos(tWater * 1.15 + phase * 1.6);
           const a1 = 0.08 + 0.08 * (wave1 * 0.5 + 0.5);
@@ -5309,7 +5586,7 @@ export class IsoSceneView {
       }
     }
 
-    // Slanted rain streaks overlay across viewport during outdoor rain (ulewa)
+    // Slanted rain streaks overlay across viewport during outdoor rain (ulewa) — scaled down on phones
     if (
       this.bufferMode === 'final_pbr' &&
       this.cachedIsOutdoor &&
@@ -5320,7 +5597,8 @@ export class IsoSceneView {
       const spanW = Math.max(400, maxLocalX - minLocalX + 160);
       const spanH = Math.max(300, maxLocalY - minLocalY + 160);
       const tRain = this.elapsedSeconds;
-      for (let i = 0; i < 65; i++) {
+      const rainCount = this.isMobilePerfProfile ? 34 : 58;
+      for (let i = 0; i < rainCount; i++) {
         const seedX = ((i * 2654435761) >>> 0) / 4294967296;
         const seedY = (((i + 37) * 2246822519) >>> 0) / 4294967296;
         const speed = 520 + (i % 5) * 65;
@@ -6574,7 +6852,27 @@ export class IsoSceneView {
                 this.reducedMotion
               )
             : null;
-          const mirrorSign = texPair.allowMirrorX && ((prop.variant ?? 0) & 1) === 1 ? -1 : 1;
+          let mirrorSign = texPair.allowMirrorX && ((prop.variant ?? 0) & 1) === 1 ? -1 : 1;
+          if (prop.kind === 'exit_path') {
+            // brama_szlaku.webp spans bottom-left -> top-right (screen Y axis) by default;
+            // flip horizontally whenever the exit gate spans along screen X (North/South exits at rot 0/2)
+            let spansScreenX: boolean;
+            if (fp.width !== fp.height) {
+              spansScreenX = fp.width > fp.height;
+            } else {
+              const distY = Math.min(prop.y, mapH - 1 - prop.y);
+              const distX = Math.min(prop.x, mapW - 1 - prop.x);
+              const isNorthSouthEdge = distY <= distX;
+              spansScreenX = this.rotation % 2 === 0 ? isNorthSouthEdge : !isNorthSouthEdge;
+            }
+            mirrorSign = spansScreenX ? -1 : 1;
+          } else if (prop.kind === 'wattle_fence' || prop.kind === 'graveyard_fence') {
+            // plot_pleciony.webp & plot_cmentarny.webp span top-left -> bottom-right (screen X axis) by default;
+            // flip horizontally whenever the fence footprint runs along screen Y (sizeY > sizeX or rotated 90°)
+            if (fp.width !== fp.height) {
+              mirrorSign = fp.height > fp.width ? -1 : 1;
+            }
+          }
           const finalScaleX =
             vt.scaleX * mirrorSign * arcanePulse.scale * (reactionTx ? reactionTx.scaleX : 1);
           const finalScaleY =
@@ -6586,13 +6884,6 @@ export class IsoSceneView {
           const totalSkewX = windSkew + (reactionTx ? reactionTx.skewX : 0);
           if (totalSkewX !== 0) {
             sp.skew.x = totalSkewX;
-          }
-          if (arcanePulse.glowAlpha > 0 && this.bufferMode === 'final_pbr') {
-            const glowGfx = this.displayPool.graphics();
-            glowGfx
-              .ellipse(scr.x, scr.y - 8, 22 * arcanePulse.scale, 11 * arcanePulse.scale)
-              .fill({ color: 0x38bdf8, alpha: arcanePulse.glowAlpha * 0.45 });
-            this.sortedObjectLayer.addChild(glowGfx);
           }
 
           // Apply smooth X-Ray Wall Cutaway & Tall-Prop Occluding Fade (trees, buildings, gates, towers)
@@ -6706,16 +6997,22 @@ export class IsoSceneView {
             const flicker2 = Math.cos(t * 13.0 + phase * 1.4) * 2.1;
             const pulse = 0.88 + 0.12 * Math.sin(t * 7.2 + phase);
 
+            const glowTex = this.getWarmGlowTexture();
+            if (glowTex) {
+              // Soft Gaussian warm ember/torch glow sprite (zero hard vector edges; also gives warm ground light on phones!)
+              const glowSp = this.displayPool.sprite(glowTex);
+              glowSp.anchor.set(0.5, 0.5);
+              glowSp.position.set(scr.x, flameBaseY + (isCampfire ? 4 : -4));
+              const glowW = (isCampfire ? 1.55 : 0.95) * pulse;
+              const glowH = (isCampfire ? 0.85 : 0.78) * pulse;
+              glowSp.scale.set(glowW, glowH);
+              glowSp.tint = isCampfire ? 0xff8a2b : 0xffa63d;
+              glowSp.alpha = (this.timeOfDay === 'noc' ? 0.42 : 0.24) * pulse;
+              glowSp.blendMode = 'add';
+              this.sortedObjectLayer.addChild(glowSp);
+            }
+
             const flameGfx = this.displayPool.graphics();
-            // Soft warm radial ember halo grounded over the logs
-            flameGfx
-              .ellipse(
-                scr.x,
-                flameBaseY + (isCampfire ? 2 : 0),
-                flameRadius * 2.1 * pulse,
-                flameRadius * (isCampfire ? 1.05 : 0.9) * pulse
-              )
-              .fill({ color: 0xff6d00, alpha: 0.16 * pulse });
 
             if (prop.isOpen || !isCampfire) {
               // Outer organic flame tongue (quadratic curves instead of sharp triangles)
@@ -7872,6 +8169,9 @@ export class IsoSceneView {
     }
 
     // 4. Render Atmospheric Ember, Spark, Leaf, Firefly, Mist, and Dust Particles in Final PBR Mode
+    let activeSmokeSprites = 0;
+    this.smokeLayer.visible = this.bufferMode === 'final_pbr';
+    const smokeTexList = this.bufferMode === 'final_pbr' ? this.getSmokeTextures() : [];
     if (this.bufferMode === 'final_pbr') {
       for (const p of this.particles) {
         const rotP = toRotatedContinuous(p.x, p.y, mapW, mapH, this.rotation);
@@ -7880,41 +8180,85 @@ export class IsoSceneView {
         const envelope = Math.sin(lifeRatio * Math.PI);
 
         if (p.kind === 'leaf') {
-          const flutter = Math.sin((p.phase ?? 0) + p.life * 5.2);
-          const rx = p.size * (0.9 + 0.35 * Math.abs(flutter));
-          const ry = p.size * (0.45 + 0.25 * Math.abs(Math.cos((p.phase ?? 0) + p.life * 4.1)));
+          // Crisp tumbling pointed autumn leaf silhouette + stem/vein (never a flat oval blob!)
+          const angle = p.rot ?? (p.phase ?? 0) + p.life * 2.2;
+          const tumble = 0.38 + 0.62 * Math.abs(Math.cos((p.phase ?? 0) + p.life * 3.4));
+          const len = p.size * 1.35;
+          const wid = p.size * 0.62 * tumble;
+          const cosA = Math.cos(angle);
+          const sinA = Math.sin(angle);
+          const tipX = scrP.x + cosA * len;
+          const tipY = scrP.y + sinA * len;
+          const baseX = scrP.x - cosA * len * 0.75;
+          const baseY = scrP.y - sinA * len * 0.75;
+          const ctrl1X = scrP.x - sinA * wid;
+          const ctrl1Y = scrP.y + cosA * wid;
+          const ctrl2X = scrP.x + sinA * wid;
+          const ctrl2Y = scrP.y - cosA * wid;
+          const leafAlpha = envelope * 0.88;
           this.lightingOverlayGraphics
-            .ellipse(scrP.x, scrP.y, rx, ry)
-            .fill({ color: p.color, alpha: envelope * 0.72 });
+            .moveTo(baseX, baseY)
+            .quadraticCurveTo(ctrl1X, ctrl1Y, tipX, tipY)
+            .quadraticCurveTo(ctrl2X, ctrl2Y, baseX, baseY)
+            .closePath()
+            .fill({ color: p.color, alpha: leafAlpha })
+            .moveTo(baseX - cosA * 1.8, baseY - sinA * 1.8)
+            .lineTo(tipX, tipY)
+            .stroke({ color: 0x3b2612, width: 0.75, alpha: leafAlpha * 0.65 });
         } else if (p.kind === 'firefly') {
-          const pulse = 0.4 + 0.6 * Math.abs(Math.sin((p.phase ?? 0) + p.life * 3.8));
-          const alpha = envelope * pulse * 0.85;
+          const pulse = 0.35 + 0.65 * Math.abs(Math.sin((p.phase ?? 0) + p.life * 3.4));
+          const alpha = envelope * pulse * 0.72;
           this.lightingOverlayGraphics
-            .circle(scrP.x, scrP.y, p.size * 2.1)
-            .fill({ color: p.color, alpha: alpha * 0.24 });
-          this.lightingOverlayGraphics
-            .circle(scrP.x, scrP.y, p.size * 0.7)
-            .fill({ color: 0xfefce8, alpha: alpha * 0.92 });
-        } else if (p.kind === 'mist') {
-          const drift = Math.sin((p.phase ?? 0) + p.life * 0.9) * 8;
-          this.lightingOverlayGraphics
-            .ellipse(scrP.x, scrP.y, p.size * 2.4, p.size * 0.72)
-            .fill({ color: p.color, alpha: envelope * 0.014 })
-            .ellipse(scrP.x + drift * 0.5, scrP.y - 1, p.size * 1.75, p.size * 0.52)
-            .fill({ color: p.color, alpha: envelope * 0.018 })
-            .ellipse(scrP.x - drift * 0.4, scrP.y + 1, p.size * 1.15, p.size * 0.34)
-            .fill({ color: p.color, alpha: envelope * 0.02 });
+            .circle(scrP.x, scrP.y, p.size * 1.8)
+            .fill({ color: p.color, alpha: alpha * 0.16 })
+            .circle(scrP.x, scrP.y, p.size * 0.65)
+            .fill({ color: 0xfefce8, alpha: alpha * 0.88 });
+        } else if (p.kind === 'mist' && smokeTexList.length > 0) {
+          let sprite = this.smokeSpritePool[activeSmokeSprites];
+          if (!sprite) {
+            sprite = new Sprite(smokeTexList[0]);
+            sprite.anchor.set(0.5, 0.5);
+            this.smokeLayer.addChild(sprite);
+            this.smokeSpritePool.push(sprite);
+          }
+          const tex = smokeTexList[(p.variant ?? 0) % smokeTexList.length];
+          if (sprite.texture !== tex) sprite.texture = tex;
+          const drift = Math.sin((p.phase ?? 0) + p.life * 0.75) * 9;
+          const baseScale = Math.max(0.45, p.size / 36);
+          sprite.position.set(scrP.x + drift, scrP.y);
+          sprite.scale.set(baseScale * 2.5, baseScale * 0.78);
+          sprite.rotation = 0;
+          sprite.tint = p.color;
+          sprite.alpha = envelope * 0.065;
+          sprite.visible = sprite.alpha > 0.003;
+          activeSmokeSprites += 1;
         } else if (p.kind === 'dust') {
           this.lightingOverlayGraphics
             .circle(scrP.x, scrP.y, p.size)
             .fill({ color: p.color, alpha: envelope * 0.26 });
-        } else if (p.kind === 'smoke') {
-          const expand = 0.85 + lifeRatio * 1.45;
-          const smokeAlpha = envelope * (1 - lifeRatio * 0.35) * 0.14;
-          const drift = Math.sin((p.phase ?? 0) + p.life * 1.4) * 3.5;
-          this.lightingOverlayGraphics
-            .ellipse(scrP.x + drift, scrP.y, p.size * expand, p.size * expand * 0.65)
-            .fill({ color: p.color, alpha: smokeAlpha });
+        } else if (p.kind === 'smoke' && smokeTexList.length > 0) {
+          let sprite = this.smokeSpritePool[activeSmokeSprites];
+          if (!sprite) {
+            sprite = new Sprite(smokeTexList[0]);
+            sprite.anchor.set(0.5, 0.5);
+            this.smokeLayer.addChild(sprite);
+            this.smokeSpritePool.push(sprite);
+          }
+          const tex = smokeTexList[(p.variant ?? 0) % smokeTexList.length];
+          if (sprite.texture !== tex) sprite.texture = tex;
+          // Smooth organic expansion: slender ribbon at chimney mouth -> soft dispersing cloud high up
+          const scale = (p.size / 64) * (0.42 + lifeRatio * 1.75);
+          const fadeIn = Math.min(1, lifeRatio / 0.14);
+          const fadeOut = Math.pow(Math.max(0, 1 - lifeRatio), 1.45);
+          const baseOpacity = this.timeOfDay === 'noc' ? 0.19 : 0.24;
+          const curlX = Math.sin((p.phase ?? 0) + p.life * 1.35) * (2.5 + lifeRatio * 9);
+          sprite.position.set(scrP.x + (p.screenDx ?? 0) + curlX, scrP.y);
+          sprite.scale.set(scale * (1.0 + lifeRatio * 0.25), scale * (0.88 + lifeRatio * 0.12));
+          sprite.rotation = p.rot ?? 0;
+          sprite.tint = p.color;
+          sprite.alpha = fadeIn * fadeOut * baseOpacity;
+          sprite.visible = sprite.alpha > 0.004;
+          activeSmokeSprites += 1;
         } else if (p.kind === 'blood') {
           // Motion-stretched dark oxblood droplet along its real 3D ballistic trajectory
           const fade = Math.max(0, 1 - lifeRatio * lifeRatio);
@@ -7926,18 +8270,52 @@ export class IsoSceneView {
             .stroke({ color: p.color, width: Math.max(1.1, p.size * 0.9), alpha: fade * 0.84 })
             .circle(scrP.x, scrP.y, p.size * 0.68)
             .fill({ color: p.color, alpha: fade * 0.92 });
-        } else if (p.kind === 'blood_mist') {
-          // Subtle expanding dark oxblood aerosol mist at impact site
-          const expand = 0.65 + lifeRatio * 1.45;
-          const mistAlpha = (1 - lifeRatio) * (1 - lifeRatio) * 0.34;
-          this.lightingOverlayGraphics
-            .circle(scrP.x, scrP.y, p.size * expand)
-            .fill({ color: p.color, alpha: mistAlpha });
+        } else if (p.kind === 'blood_mist' && smokeTexList.length > 0) {
+          // Soft painterly dark oxblood impact aerosol haze (no hard vector circles)
+          let sprite = this.smokeSpritePool[activeSmokeSprites];
+          if (!sprite) {
+            sprite = new Sprite(smokeTexList[0]);
+            sprite.anchor.set(0.5, 0.5);
+            this.smokeLayer.addChild(sprite);
+            this.smokeSpritePool.push(sprite);
+          }
+          const tex = smokeTexList[(p.variant ?? 1) % smokeTexList.length];
+          if (sprite.texture !== tex) sprite.texture = tex;
+          const expand = (p.size / 48) * (0.65 + lifeRatio * 1.35);
+          const mistAlpha = (1 - lifeRatio) * (1 - lifeRatio) * 0.42;
+          sprite.position.set(scrP.x, scrP.y);
+          sprite.scale.set(expand, expand * 0.85);
+          sprite.rotation = p.phase ?? 0;
+          sprite.tint = p.color;
+          sprite.alpha = mistAlpha;
+          sprite.visible = mistAlpha > 0.004;
+          activeSmokeSprites += 1;
         } else if (p.kind === 'feather') {
           const sway = Math.sin((p.phase ?? 0) + p.life * 5.2);
           this.lightingOverlayGraphics
             .ellipse(scrP.x, scrP.y, p.size * 1.45, Math.max(0.8, p.size * 0.42 * (0.65 + 0.35 * Math.abs(sway))))
             .fill({ color: p.color, alpha: envelope * 0.88 });
+        } else if (p.kind === 'snow') {
+          const snowTex = this.getSnowflakeTexture();
+          if (snowTex) {
+            let sprite = this.smokeSpritePool[activeSmokeSprites];
+            if (!sprite) {
+              sprite = new Sprite(snowTex);
+              sprite.anchor.set(0.5, 0.5);
+              this.smokeLayer.addChild(sprite);
+              this.smokeSpritePool.push(sprite);
+            }
+            if (sprite.texture !== snowTex) sprite.texture = snowTex;
+            const drift = Math.sin((p.phase ?? 0) + p.life * 2.1) * 5;
+            const sc = Math.max(0.14, p.size / 18);
+            sprite.position.set(scrP.x + drift, scrP.y);
+            sprite.scale.set(sc, sc);
+            sprite.rotation = 0;
+            sprite.tint = p.color;
+            sprite.alpha = envelope * 0.72;
+            sprite.visible = sprite.alpha > 0.01;
+            activeSmokeSprites += 1;
+          }
         } else if (p.kind === 'moth') {
           const flutter = 0.65 + 0.35 * Math.abs(Math.sin((p.phase ?? 0) + p.life * 14));
           this.lightingOverlayGraphics
@@ -7954,6 +8332,9 @@ export class IsoSceneView {
             .circle(scrP.x, scrP.y, p.size)
             .fill({ color: p.color, alpha: alpha * 0.65 });
         }
+      }
+      for (let i = activeSmokeSprites; i < this.smokeSpritePool.length; i += 1) {
+        this.smokeSpritePool[i].visible = false;
       }
 
       // 4b. Render Gliding Ambient Ravens (ground shadow + flapping silhouette)
@@ -8232,5 +8613,94 @@ export class IsoSceneView {
     }
 
     this.displayPool.endFrame();
+  }
+
+  private getSmokeTextures(): Texture[] {
+    if (this.smokeTextures.length > 0) return this.smokeTextures;
+    if (typeof document === 'undefined') return [];
+
+    // Generate 3 distinct organic multi-lobe painterly smoke-wisp textures (128x128, zero hard edges)
+    const variants: Array<Array<[number, number, number, number]>> = [
+      [
+        [64, 64, 46, 0.42],
+        [46, 56, 34, 0.32],
+        [82, 60, 32, 0.3],
+        [60, 44, 28, 0.26],
+        [70, 78, 30, 0.24]
+      ],
+      [
+        [64, 66, 44, 0.4],
+        [48, 72, 32, 0.3],
+        [78, 52, 34, 0.32],
+        [54, 48, 28, 0.26],
+        [84, 74, 26, 0.22]
+      ],
+      [
+        [62, 62, 42, 0.38],
+        [44, 62, 30, 0.32],
+        [80, 68, 34, 0.3],
+        [66, 44, 30, 0.28],
+        [52, 80, 26, 0.22]
+      ]
+    ];
+
+    for (const lobes of variants) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 128;
+      canvas.height = 128;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+      for (const [cx, cy, r, peakAlpha] of lobes) {
+        const grad = ctx.createRadialGradient(cx, cy, r * 0.08, cx, cy, r);
+        grad.addColorStop(0, `rgba(255,255,255,${peakAlpha})`);
+        grad.addColorStop(0.42, `rgba(248,248,248,${peakAlpha * 0.52})`);
+        grad.addColorStop(0.75, `rgba(235,235,235,${peakAlpha * 0.14})`);
+        grad.addColorStop(1, 'rgba(220,220,220,0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      this.smokeTextures.push(Texture.from(canvas));
+    }
+    return this.smokeTextures;
+  }
+
+  private getWarmGlowTexture(): Texture | null {
+    if (this.warmGlowTexture) return this.warmGlowTexture;
+    if (typeof document === 'undefined') return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const grad = ctx.createRadialGradient(64, 64, 2, 64, 64, 62);
+    grad.addColorStop(0, 'rgba(255,244,214,0.92)');
+    grad.addColorStop(0.28, 'rgba(255,168,76,0.48)');
+    grad.addColorStop(0.62, 'rgba(234,88,12,0.14)');
+    grad.addColorStop(1, 'rgba(234,88,12,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 128);
+    this.warmGlowTexture = Texture.from(canvas);
+    return this.warmGlowTexture;
+  }
+
+  private getSnowflakeTexture(): Texture | null {
+    if (this.snowflakeTexture) return this.snowflakeTexture;
+    if (typeof document === 'undefined') return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = 32;
+    canvas.height = 32;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const grad = ctx.createRadialGradient(16, 16, 1, 16, 16, 14);
+    grad.addColorStop(0, 'rgba(255,255,255,0.95)');
+    grad.addColorStop(0.35, 'rgba(226,238,255,0.55)');
+    grad.addColorStop(0.75, 'rgba(203,222,248,0.12)');
+    grad.addColorStop(1, 'rgba(203,222,248,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 32, 32);
+    this.snowflakeTexture = Texture.from(canvas);
+    return this.snowflakeTexture;
   }
 }
