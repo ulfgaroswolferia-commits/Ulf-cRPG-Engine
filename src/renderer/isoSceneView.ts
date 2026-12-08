@@ -92,6 +92,7 @@ import {
 import { findPathAStar3D, PathStepNode } from '../core/pathfinding';
 import { PropKind, TileTerrainType, WorldPropEntity } from '../core/worldMap';
 import {
+  type CombatAttackMode,
   computeAttackPreview,
   createDefaultProficiencies,
   EnemyDifficultyTier
@@ -542,6 +543,54 @@ export interface CombatTargetLineVisual {
   color: number;
   label: string;
 }
+
+export interface CombatMoveTilePreview {
+  apCost: number;
+  remainingAp: number;
+  canAffordMove: boolean;
+  canAttackAfterMove: boolean;
+  reachableEnemyIds: string[];
+  contextIcons: string[];
+  summaryLabel: string;
+  tone: 'attack_ok' | 'move_only' | 'cannot_afford';
+}
+
+export interface CombatEnemyHoverPreview {
+  inRange: boolean;
+  canAfford: boolean;
+  approachTile: { x: number; y: number } | null;
+  canApproachAndAttack: boolean;
+  badgeText: string;
+  tone: 'ready' | 'approach_attack' | 'approach_only' | 'blocked';
+}
+
+export type CombatHudActionPreview =
+  | {
+      kind: 'attack_mode';
+      mode: CombatAttackMode;
+      targetId: string;
+    }
+  | {
+      kind: 'maneuver';
+      targetId: string;
+      label: string;
+      apCost: number;
+      inRange: boolean;
+      canUse: boolean;
+      secondaryTargetId?: string | null;
+      knockbackTile?: { x: number; y: number } | null;
+      badgeText: string;
+    }
+  | {
+      kind: 'barrel';
+      barrelId: string;
+      barrelX: number;
+      barrelY: number;
+      radiusTiles: number;
+      affectedEnemyIds: string[];
+      affectedAllyIds: string[];
+      playerAffected: boolean;
+    };
 
 /**
  * Pure tactical targeting line classification for 2.5D combat hover preview.
@@ -1044,6 +1093,25 @@ export class IsoSceneView {
     maxLife: number;
     color: number;
   }> = [];
+
+  public getCombatMoveTilePreview?: (
+    destX: number,
+    destY: number,
+    moveApCost: number
+  ) => CombatMoveTilePreview | null;
+  public getCombatEnemyHoverPreview?: (
+    enemyId: string,
+    modeOverride?: CombatAttackMode
+  ) => CombatEnemyHoverPreview | null;
+  public onCombatEnemyHoverChange?: (enemyId: string | null) => void;
+  private combatHudActionPreview: CombatHudActionPreview | null = null;
+  private lastHoveredCombatEnemyId: string | null = null;
+  private cachedApproachPathKey = '';
+  private cachedApproachPath: PathStepNode[] = [];
+
+  public setCombatHudActionPreview(preview: CombatHudActionPreview | null): void {
+    this.combatHudActionPreview = preview;
+  }
 
   public isInteractiveHighlightActive(): boolean {
     return this.isHighlightAltHeld || this.isHighlightPinned;
@@ -5718,8 +5786,239 @@ export class IsoSceneView {
       }
     }
 
-    // 2. Render Hovered Tile Highlight & Active Player A* Path Preview
-    if (this.hoveredWorldTile) {
+    // Sync hovered hostile enemy ID to game UI (temporary side-card preview)
+    const hoveredHostileForUi =
+      isPlayerCombatTurn && this.hoveredWorldTile
+        ? (this.game.npcs.find(
+            (n) =>
+              n.tileX === this.hoveredWorldTile!.x &&
+              n.tileY === this.hoveredWorldTile!.y &&
+              n.combat?.isHostile &&
+              n.combat.isAlive
+          )?.id ?? null)
+        : null;
+    if (hoveredHostileForUi !== this.lastHoveredCombatEnemyId) {
+      this.lastHoveredCombatEnemyId = hoveredHostileForUi;
+      this.onCombatEnemyHoverChange?.(hoveredHostileForUi);
+    }
+
+    // Priority 1: Active HUD Action Spatial Preview ([R] Maneuver, [1]/[2] Attack Mode, Oil Barrel)
+    const activeHudPreview = isPlayerCombatTurn ? this.combatHudActionPreview : null;
+    if (activeHudPreview) {
+      const playerRot = toRotatedContinuous(
+        this.game.player.x,
+        this.game.player.y,
+        mapW,
+        mapH,
+        this.rotation
+      );
+      const playerScr = gridToScreen(playerRot.rx, playerRot.ry, this.game.player.z);
+
+      if (activeHudPreview.kind === 'barrel') {
+        const bZ = this.game.map.tiles[activeHudPreview.barrelY]?.[activeHudPreview.barrelX]?.z ?? 0;
+        const bRot = toRotatedContinuous(
+          activeHudPreview.barrelX + 0.5,
+          activeHudPreview.barrelY + 0.5,
+          mapW,
+          mapH,
+          this.rotation
+        );
+        const bScr = gridToScreen(bRot.rx, bRot.ry, bZ);
+        const ringPts: number[] = [];
+        const samples = 24;
+        for (let i = 0; i < samples; i++) {
+          const ang = (i / samples) * Math.PI * 2;
+          const wx = activeHudPreview.barrelX + 0.5 + Math.cos(ang) * activeHudPreview.radiusTiles;
+          const wy = activeHudPreview.barrelY + 0.5 + Math.sin(ang) * activeHudPreview.radiusTiles;
+          const ptRot = toRotatedContinuous(wx, wy, mapW, mapH, this.rotation);
+          const ptScr = gridToScreen(ptRot.rx, ptRot.ry, bZ);
+          ringPts.push(ptScr.x, ptScr.y);
+        }
+        this.cursorAndPathGraphics
+          .poly(ringPts)
+          .fill({ color: 0xf97316, alpha: 0.14 })
+          .stroke({ color: 0xfb923c, width: 2.0, alpha: 0.85 });
+
+        for (const eid of activeHudPreview.affectedEnemyIds) {
+          const e = this.game.npcs.find((n) => n.id === eid);
+          if (!e) continue;
+          const eRot = toRotatedContinuous(e.x, e.y, mapW, mapH, this.rotation);
+          const eScr = gridToScreen(eRot.rx, eRot.ry, e.z);
+          this.cursorAndPathGraphics
+            .ellipse(eScr.x, eScr.y, 24, 12)
+            .fill({ color: 0xef4444, alpha: 0.22 })
+            .stroke({ color: 0xfca5a5, width: 2.0, alpha: 0.92 });
+        }
+
+        const friendlyPulse = 0.72 + Math.sin(this.elapsedSeconds * 8) * 0.25;
+        for (const aid of activeHudPreview.affectedAllyIds) {
+          const a = this.game.npcs.find((n) => n.id === aid);
+          if (!a) continue;
+          const aRot = toRotatedContinuous(a.x, a.y, mapW, mapH, this.rotation);
+          const aScr = gridToScreen(aRot.rx, aRot.ry, a.z);
+          this.cursorAndPathGraphics
+            .ellipse(aScr.x, aScr.y, 26, 13)
+            .fill({ color: 0xfef08a, alpha: 0.18 })
+            .stroke({ color: 0xfacc15, width: 2.4, alpha: friendlyPulse });
+        }
+        if (activeHudPreview.playerAffected) {
+          this.cursorAndPathGraphics
+            .ellipse(playerScr.x, playerScr.y, 26, 13)
+            .fill({ color: 0xfef08a, alpha: 0.18 })
+            .stroke({ color: 0xfacc15, width: 2.4, alpha: friendlyPulse });
+        }
+
+        const warnFriendly =
+          activeHudPreview.playerAffected || activeHudPreview.affectedAllyIds.length > 0;
+        const barrelText = warnFriendly
+          ? `🔥 Wybuch (${activeHudPreview.affectedEnemyIds.length} wrog.) · ⚠️ Sojusznik w zasięgu!`
+          : `🔥 Wybuch (${activeHudPreview.affectedEnemyIds.length} wrog.) · 3 AP`;
+        const bLabel = this.displayPool.text(barrelText, 'hud_barrel_preview', () => ({
+          fontFamily: 'Inter, system-ui, sans-serif',
+          fontSize: 11,
+          fontWeight: '700',
+          fill: warnFriendly ? '#fde047' : '#fed7aa',
+          stroke: { color: '#1c1008', width: 3.2 }
+        }));
+        bLabel.anchor.set(0.5, 1);
+        bLabel.position.set(bScr.x, bScr.y - 34);
+        this.debugOverlayContainer.addChild(bLabel);
+      } else if (activeHudPreview.kind === 'maneuver') {
+        const target = this.game.npcs.find(
+          (n) => n.id === activeHudPreview.targetId && n.combat?.isAlive
+        );
+        if (target) {
+          const tRot = toRotatedContinuous(target.x, target.y, mapW, mapH, this.rotation);
+          const tScr = gridToScreen(tRot.rx, tRot.ry, target.z);
+          const lineColor = activeHudPreview.canUse ? 0xf59e0b : 0xef4444;
+          const sx = playerScr.x;
+          const sy = playerScr.y - 26;
+          const ex = tScr.x;
+          const ey = tScr.y - 26;
+          this.cursorAndPathGraphics
+            .moveTo(sx, sy)
+            .lineTo(ex, ey)
+            .stroke({ color: lineColor, width: 2.4, alpha: 0.88 })
+            .ellipse(tScr.x, tScr.y, 24, 12)
+            .fill({ color: lineColor, alpha: 0.16 })
+            .stroke({ color: lineColor, width: 2.0, alpha: 0.9 });
+
+          const mLabel = this.displayPool.text(
+            activeHudPreview.badgeText,
+            'hud_maneuver_preview',
+            () => ({
+              fontFamily: 'Inter, system-ui, sans-serif',
+              fontSize: 11,
+              fontWeight: '700',
+              fill: activeHudPreview.canUse ? '#fef3c7' : '#fecaca',
+              stroke: { color: '#0f172a', width: 3.2 }
+            })
+          );
+          mLabel.anchor.set(0.5, 1);
+          mLabel.position.set((sx + ex) * 0.5, (sy + ey) * 0.5 - 12);
+          this.debugOverlayContainer.addChild(mLabel);
+
+          if (activeHudPreview.secondaryTargetId) {
+            const sec = this.game.npcs.find(
+              (n) => n.id === activeHudPreview.secondaryTargetId && n.combat?.isAlive
+            );
+            if (sec) {
+              const sRot = toRotatedContinuous(sec.x, sec.y, mapW, mapH, this.rotation);
+              const sScr = gridToScreen(sRot.rx, sRot.ry, sec.z);
+              this.cursorAndPathGraphics
+                .moveTo(sx, sy)
+                .lineTo(sScr.x, sScr.y - 24)
+                .stroke({ color: 0xfbbf24, width: 1.7, alpha: 0.65 })
+                .ellipse(sScr.x, sScr.y, 22, 11)
+                .fill({ color: 0xfbbf24, alpha: 0.16 })
+                .stroke({ color: 0xfde047, width: 1.8, alpha: 0.85 });
+              const secLabel = this.displayPool.text('+70% ⚔️', 'hud_cleave_sec', () => ({
+                fontFamily: 'Inter, system-ui, sans-serif',
+                fontSize: 10,
+                fontWeight: '700',
+                fill: '#fde047',
+                stroke: { color: '#0f172a', width: 3 }
+              }));
+              secLabel.anchor.set(0.5, 1);
+              secLabel.position.set(sScr.x, sScr.y - 46);
+              this.debugOverlayContainer.addChild(secLabel);
+            }
+          }
+
+          if (activeHudPreview.knockbackTile) {
+            const kb = activeHudPreview.knockbackTile;
+            const kbZ = this.game.map.tiles[kb.y]?.[kb.x]?.z ?? target.z;
+            const kbRot = toRotatedGrid(kb.x, kb.y, mapW, mapH, this.rotation);
+            const kbScr = gridToScreen(kbRot.rx + 0.5, kbRot.ry + 0.5, kbZ);
+            this.cursorAndPathGraphics
+              .moveTo(tScr.x, tScr.y)
+              .lineTo(kbScr.x, kbScr.y)
+              .stroke({ color: 0x38bdf8, width: 2.2, alpha: 0.9 })
+              .poly([
+                kbScr.x,
+                kbScr.y - TILE_HEIGHT * 0.42,
+                kbScr.x + TILE_WIDTH * 0.42,
+                kbScr.y,
+                kbScr.x,
+                kbScr.y + TILE_HEIGHT * 0.42,
+                kbScr.x - TILE_WIDTH * 0.42,
+                kbScr.y
+              ])
+              .fill({ color: 0x38bdf8, alpha: 0.18 })
+              .stroke({ color: 0x7dd3fc, width: 1.8, alpha: 0.9 });
+            const kbLabel = this.displayPool.text('➜ Odepchnięcie', 'hud_kb_tile', () => ({
+              fontFamily: 'Inter, system-ui, sans-serif',
+              fontSize: 10,
+              fontWeight: '700',
+              fill: '#bae6fd',
+              stroke: { color: '#0c1929', width: 3 }
+            }));
+            kbLabel.anchor.set(0.5, 1);
+            kbLabel.position.set(kbScr.x, kbScr.y - 16);
+            this.debugOverlayContainer.addChild(kbLabel);
+          }
+        }
+      } else if (activeHudPreview.kind === 'attack_mode') {
+        const target = this.game.npcs.find(
+          (n) => n.id === activeHudPreview.targetId && n.combat?.isAlive
+        );
+        const modePreview = target
+          ? this.getCombatEnemyHoverPreview?.(target.id, activeHudPreview.mode) ?? null
+          : null;
+        if (target && modePreview) {
+          const tRot = toRotatedContinuous(target.x, target.y, mapW, mapH, this.rotation);
+          const tScr = gridToScreen(tRot.rx, tRot.ry, target.z);
+          const color =
+            modePreview.tone === 'ready'
+              ? 0x4deeea
+              : modePreview.tone === 'approach_attack'
+                ? 0xf59e0b
+                : 0xff453a;
+          this.cursorAndPathGraphics
+            .moveTo(playerScr.x, playerScr.y - 26)
+            .lineTo(tScr.x, tScr.y - 26)
+            .stroke({ color, width: 2.2, alpha: 0.85 })
+            .ellipse(tScr.x, tScr.y, 24, 12)
+            .stroke({ color, width: 2.0, alpha: 0.88 });
+          const modeLabel = this.displayPool.text(modePreview.badgeText, 'hud_mode_preview', () => ({
+            fontFamily: 'Inter, system-ui, sans-serif',
+            fontSize: 11,
+            fontWeight: '700',
+            fill: '#f8fafc',
+            stroke: { color: '#0f172a', width: 3.2 }
+          }));
+          modeLabel.anchor.set(0.5, 1);
+          modeLabel.position.set(
+            (playerScr.x + tScr.x) * 0.5,
+            (playerScr.y + tScr.y) * 0.5 - 38
+          );
+          this.debugOverlayContainer.addChild(modeLabel);
+        }
+      }
+    }
+
+    // 2. Render Hovered Tile Highlight & Active Player A* Path Preview (suppressed when HUD action preview is active)
+    if (this.hoveredWorldTile && !activeHudPreview) {
       const { x: hx, y: hy, z: hz } = this.hoveredWorldTile;
       const rotHover = toRotatedGrid(hx, hy, mapW, mapH, this.rotation);
       const hScr = gridToScreen(rotHover.rx + 0.5, rotHover.ry + 0.5, hz);
@@ -5777,11 +6076,11 @@ export class IsoSceneView {
             })
           );
           warnLabel.anchor.set(0.5, 1);
-          warnLabel.position.set(hScr.x, hScr.y - 22);
+          warnLabel.position.set(hScr.x, hScr.y - 38);
           this.debugOverlayContainer.addChild(warnLabel);
         }
 
-        // Tactical Combat Hover: Flanking Wedge behind enemy + Dashed Targeting Line (LOS/Range/Cover)
+        // Priority 2: Tactical Combat Enemy Hover (Flanking Wedge + Targeting Line / Approach+Attack Preview)
         if (isPlayerCombatTurn && npcHover?.combat?.isHostile && npcHover.combat.isAlive) {
           const enemyRot = toRotatedContinuous(npcHover.x, npcHover.y, mapW, mapH, this.rotation);
           const enemyScr = gridToScreen(enemyRot.rx, enemyRot.ry, npcHover.z);
@@ -5813,7 +6112,8 @@ export class IsoSceneView {
             .fill({ color: 0xfacc15, alpha: 0.14 })
             .stroke({ color: 0xfde047, width: 1.2, alpha: 0.45 });
 
-          // 2. Dashed tactical targeting line (clean / cover / out-of-range)
+          // 2. Pre-click attack / approach+attack preview
+          const customEnemyPreview = this.getCombatEnemyHoverPreview?.(npcHover.id) ?? null;
           const playerSnap = this.game.getActorCombatant(this.game.player);
           const dist = Math.hypot(
             npcHover.tileX - this.game.player.tileX,
@@ -5821,9 +6121,10 @@ export class IsoSceneView {
           );
           const maxRange = playerSnap.derived.weaponProfile.maxRange;
           const isRanged = maxRange > 1.8;
-          const inRange = dist <= maxRange + 0.35;
-          const hasEnoughAp =
-            (this.game.player.combat?.ap ?? 0) >= playerSnap.derived.weaponProfile.baseApCost;
+          const inRange = customEnemyPreview ? customEnemyPreview.inRange : dist <= maxRange + 0.35;
+          const hasEnoughAp = customEnemyPreview
+            ? customEnemyPreview.canAfford
+            : (this.game.player.combat?.ap ?? 0) >= playerSnap.derived.weaponProfile.baseApCost;
           const enemyHasCover = this.game.map.props.some(
             (p) =>
               p.blocksMovement &&
@@ -5838,8 +6139,61 @@ export class IsoSceneView {
             flankingActive: flank.active
           });
 
-          const sx = playerScr.x;
-          const sy = playerScr.y - 26;
+          let lineStartX = playerScr.x;
+          let lineStartY = playerScr.y - 26;
+          let lineColor = lineVisual.color;
+
+          // If out of range and approach tile is known, draw approach path dots first
+          if (customEnemyPreview && !customEnemyPreview.inRange && customEnemyPreview.approachTile) {
+            const apTile = customEnemyPreview.approachTile;
+            const approachKey = `${this.game.map.id}:${this.game.player.tileX},${this.game.player.tileY}->${apTile.x},${apTile.y}`;
+            if (approachKey !== this.cachedApproachPathKey) {
+              this.cachedApproachPathKey = approachKey;
+              this.cachedApproachPath = findPathAStar3D(
+                {
+                  width: mapW,
+                  height: mapH,
+                  isWalkable: (tx, ty) => this.game.isTileWalkable(tx, ty, this.game.player.id),
+                  getElevation: (tx, ty) => this.game.map.tiles[ty][tx].z
+                },
+                { x: this.game.player.tileX, y: this.game.player.tileY },
+                apTile
+              ).slice(1);
+            }
+            const dotColor =
+              customEnemyPreview.tone === 'approach_attack'
+                ? 0x4deeea
+                : customEnemyPreview.tone === 'approach_only'
+                  ? 0xf59e0b
+                  : 0xff453a;
+            lineColor = dotColor;
+            for (const step of this.cachedApproachPath) {
+              const rStep = toRotatedGrid(step.x, step.y, mapW, mapH, this.rotation);
+              const sPt = gridToScreen(rStep.rx + 0.5, rStep.ry + 0.5, step.z);
+              this.cursorAndPathGraphics
+                .circle(sPt.x, sPt.y, 4.5)
+                .fill({ color: dotColor, alpha: 0.78 });
+            }
+            const apZ = this.game.map.tiles[apTile.y]?.[apTile.x]?.z ?? this.game.player.z;
+            const apRot = toRotatedGrid(apTile.x, apTile.y, mapW, mapH, this.rotation);
+            const apScr = gridToScreen(apRot.rx + 0.5, apRot.ry + 0.5, apZ);
+            this.cursorAndPathGraphics
+              .ellipse(apScr.x, apScr.y, 18, 9)
+              .fill({ color: dotColor, alpha: 0.16 })
+              .stroke({ color: dotColor, width: 1.6, alpha: 0.85 });
+            lineStartX = apScr.x;
+            lineStartY = apScr.y - 20;
+          } else if (customEnemyPreview) {
+            lineColor =
+              customEnemyPreview.tone === 'ready'
+                ? lineVisual.color
+                : customEnemyPreview.tone === 'approach_only'
+                  ? 0xf59e0b
+                  : 0xff453a;
+          }
+
+          const sx = lineStartX;
+          const sy = lineStartY;
           const ex = enemyScr.x;
           const ey = enemyScr.y - 26;
           const arcLift = isRanged ? Math.min(34, Math.hypot(ex - sx, ey - sy) * 0.14) : 4;
@@ -5854,26 +6208,35 @@ export class IsoSceneView {
             this.cursorAndPathGraphics
               .moveTo(x0, y0)
               .lineTo(x1, y1)
-              .stroke({ color: lineVisual.color, width: 2.3, alpha: 0.88 });
+              .stroke({ color: lineColor, width: 2.3, alpha: 0.88 });
           }
           this.cursorAndPathGraphics
             .circle(ex, ey, 5.5)
-            .fill({ color: lineVisual.color, alpha: 0.25 })
-            .stroke({ color: lineVisual.color, width: 1.8, alpha: 0.92 });
+            .fill({ color: lineColor, alpha: 0.25 })
+            .stroke({ color: lineColor, width: 1.8, alpha: 0.92 });
 
+          const badgeContent = customEnemyPreview
+            ? customEnemyPreview.badgeText
+            : `${lineVisual.label} · ${dist.toFixed(1)}m`;
+          const badgeFill =
+            customEnemyPreview?.tone === 'approach_only'
+              ? '#fde68a'
+              : customEnemyPreview?.tone === 'blocked'
+                ? '#fecaca'
+                : '#f8fafc';
           const badgeText = this.displayPool.text(
-            `${lineVisual.label} · ${dist.toFixed(1)}m`,
-            'combat_target_line_badge',
+            badgeContent,
+            `combat_target_line_badge_${customEnemyPreview?.tone ?? 'default'}`,
             () => ({
               fontFamily: 'Inter, system-ui, sans-serif',
               fontSize: 11,
               fontWeight: '700',
-              fill: '#f8fafc',
-              stroke: { color: '#0f172a', width: 3 }
+              fill: badgeFill,
+              stroke: { color: '#0f172a', width: 3.2 }
             })
           );
           badgeText.anchor.set(0.5, 1);
-          badgeText.position.set((sx + ex) * 0.5, (sy + ey) * 0.5 - arcLift - 8);
+          badgeText.position.set((sx + ex) * 0.5, (sy + ey) * 0.5 - arcLift - 10);
           this.debugOverlayContainer.addChild(badgeText);
         }
       } else {
@@ -5887,8 +6250,12 @@ export class IsoSceneView {
           .stroke({ color: highlightColor, width: 1.1, alpha: 0.45 });
       }
 
-      // Preview A* path if in interact mode and hovering walkable tile
-      if (this.activeTool === 'interact' && this.game.isTileWalkable(hx, hy)) {
+      // Priority 3: Preview A* path if in interact mode and hovering walkable tile (and not hovering a hostile enemy)
+      if (
+        this.activeTool === 'interact' &&
+        this.game.isTileWalkable(hx, hy) &&
+        !(isPlayerCombatTurn && npcHover?.combat?.isHostile && npcHover.combat.isAlive)
+      ) {
         let previewPath: PathStepNode[];
         if (this.game.player.path.length > 0) {
           previewPath = this.game.player.path;
@@ -5913,35 +6280,90 @@ export class IsoSceneView {
         const apPerStep =
           this.game.player.combat && this.game.player.combat.crippledLegsTurns > 0 ? 2 : 1;
         const availAp = this.game.player.combat?.ap ?? 99;
+        const totalApCost = previewPath.length * apPerStep;
+        const movePreview =
+          isPlayerCombatTurn && previewPath.length > 0
+            ? this.getCombatMoveTilePreview?.(hx, hy, totalApCost) ?? null
+            : null;
 
         for (let i = 0; i < previewPath.length; i++) {
           const step = previewPath[i];
           const rStep = toRotatedGrid(step.x, step.y, mapW, mapH, this.rotation);
           const sPt = gridToScreen(rStep.rx + 0.5, rStep.ry + 0.5, step.z);
           const stepCost = (i + 1) * apPerStep;
-          const canAfford = !this.game.combatState.active || stepCost <= availAp;
+          const canAffordStep = !this.game.combatState.active || stepCost <= availAp;
+          const dotColor = !canAffordStep
+            ? 0xff453a
+            : movePreview?.tone === 'move_only'
+              ? 0xf59e0b
+              : 0x4deeea;
           this.cursorAndPathGraphics
-            .circle(sPt.x, sPt.y, 5)
-            .fill({ color: canAfford ? 0x4deeea : 0xff453a, alpha: 0.82 });
+            .circle(sPt.x, sPt.y, 4.8)
+            .fill({ color: dotColor, alpha: 0.82 });
         }
 
         if (this.game.combatState.active && previewPath.length > 0) {
-          const totalApCost = previewPath.length * apPerStep;
+          // Thin translucent sightlines from destination tile to reachable enemies
+          if (movePreview && movePreview.reachableEnemyIds.length > 0) {
+            for (const eid of movePreview.reachableEnemyIds) {
+              const enemy = this.game.npcs.find((n) => n.id === eid && n.combat?.isAlive);
+              if (!enemy) continue;
+              const eRot = toRotatedContinuous(enemy.x, enemy.y, mapW, mapH, this.rotation);
+              const eScr = gridToScreen(eRot.rx, eRot.ry, enemy.z);
+              const segs = 8;
+              for (let s = 0; s < segs; s += 2) {
+                const t0 = s / segs;
+                const t1 = Math.min(1, (s + 1.1) / segs);
+                this.cursorAndPathGraphics
+                  .moveTo(hScr.x + (eScr.x - hScr.x) * t0, hScr.y - 14 + (eScr.y - 24 - (hScr.y - 14)) * t0)
+                  .lineTo(hScr.x + (eScr.x - hScr.x) * t1, hScr.y - 14 + (eScr.y - 24 - (hScr.y - 14)) * t1)
+                  .stroke({ color: 0xfde047, width: 1.5, alpha: 0.48 });
+              }
+              this.cursorAndPathGraphics
+                .circle(eScr.x, eScr.y - 24, 3.8)
+                .fill({ color: 0xfde047, alpha: 0.55 });
+            }
+          }
+
           const canAfford = totalApCost <= availAp;
+          const labelText = movePreview ? movePreview.summaryLabel : `👣 Ruch: ${totalApCost} AP`;
+          const labelFill =
+            movePreview?.tone === 'cannot_afford' || !canAfford
+              ? 0xff5252
+              : movePreview?.tone === 'move_only'
+                ? 0xfbbf24
+                : 0x4deeea;
           const apLabel = this.displayPool.text(
-            `👣 Ruch: ${totalApCost} AP`,
-            canAfford ? 'ap_ok' : 'ap_low',
+            labelText,
+            `ap_${movePreview?.tone ?? (canAfford ? 'ok' : 'low')}`,
             () => ({
               fontFamily: 'JetBrains Mono, monospace',
               fontSize: 11,
               fontWeight: '700',
-              fill: canAfford ? 0x4deeea : 0xff5252,
+              fill: labelFill,
               stroke: { color: 0x06080c, width: 3.2 }
             })
           );
           apLabel.anchor.set(0.5, 1);
           apLabel.position.set(hScr.x, hScr.y - 16);
           this.debugOverlayContainer.addChild(apLabel);
+
+          if (movePreview && movePreview.contextIcons.length > 0) {
+            const ctxLabel = this.displayPool.text(
+              movePreview.contextIcons.join(' · '),
+              'move_ctx_icons',
+              () => ({
+                fontFamily: 'Inter, system-ui, sans-serif',
+                fontSize: 10,
+                fontWeight: '700',
+                fill: '#fef3c7',
+                stroke: { color: '#06080c', width: 3 }
+              })
+            );
+            ctxLabel.anchor.set(0.5, 1);
+            ctxLabel.position.set(hScr.x, hScr.y - 31);
+            this.debugOverlayContainer.addChild(ctxLabel);
+          }
         }
       }
     }
