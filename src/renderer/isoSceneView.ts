@@ -425,11 +425,16 @@ export function getTelegraphThreatTiles(
   mapH: number
 ): Array<{ x: number; y: number }> {
   const tiles: Array<{ x: number; y: number }> = [];
-  const radius = intent === 'terror_howl' ? 2 : 1;
+  const radius =
+    intent === 'predator_leap'
+      ? 3
+      : intent === 'terror_howl' || intent === 'bog_surge' || intent === 'astral_rift'
+        ? 2
+        : 1;
   for (let dy = -radius; dy <= radius; dy++) {
     for (let dx = -radius; dx <= radius; dx++) {
       if (dx === 0 && dy === 0) continue;
-      if (intent === 'terror_howl' && Math.abs(dx) + Math.abs(dy) > 2) continue;
+      if (radius >= 2 && Math.abs(dx) + Math.abs(dy) > radius) continue;
       const nx = originX + dx;
       const ny = originY + dy;
       if (nx >= 0 && nx < mapW && ny >= 0 && ny < mapH) {
