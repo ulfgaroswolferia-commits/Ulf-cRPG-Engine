@@ -8,6 +8,14 @@ import {
 } from './ambientCrowSystem';
 export { registerAmbientCrow3DSpec };
 import {
+  getAmbientFauna3DSpec,
+  registerAmbientFauna3DSpec,
+  spawnAmbientFaunaForMap,
+  updateAmbientFauna,
+  type AmbientFaunaEntity
+} from './ambientFaunaSystem';
+export { registerAmbientFauna3DSpec };
+import {
   Application,
   Container,
   Filter,
@@ -1326,6 +1334,7 @@ export class IsoSceneView {
   private ambientBirdCooldown = 2.5;
   private perchedCrows: PerchedCrow[] = [];
   private perchedCrowsMapKey = '';
+  private ambientFauna: AmbientFaunaEntity[] = [];
   private cachedIsOutdoor = true;
   public timeOfDay: AmbientTimeOfDay = 'dzien';
   public getTelegraphedIntent?: (actorId: string) => string | null;
@@ -3269,6 +3278,7 @@ export class IsoSceneView {
     this.ambientBirdCooldown = 2.5;
     this.perchedCrows.length = 0;
     this.perchedCrowsMapKey = '';
+    this.ambientFauna.length = 0;
     this.slashArcs.length = 0;
     this.projectiles.length = 0;
     this.groundDecals.length = 0;
@@ -4506,6 +4516,32 @@ export class IsoSceneView {
         this.game.map.props,
         this.cachedIsOutdoor,
         seed
+      );
+      this.ambientFauna = spawnAmbientFaunaForMap(
+        {
+          width: this.game.map.width,
+          height: this.game.map.height,
+          tiles: this.game.map.tiles,
+          props: this.game.map.props,
+          spawnX: this.game.player.x,
+          spawnY: this.game.player.y
+        },
+        this.cachedIsOutdoor,
+        seed + 99
+      );
+    }
+    if (this.ambientFauna.length > 0 && !this.reducedMotion) {
+      updateAmbientFauna(
+        this.ambientFauna,
+        dt,
+        this.game.player.x,
+        this.game.player.y,
+        Boolean(this.game.isStealthActive),
+        {
+          width: this.game.map.width,
+          height: this.game.map.height,
+          tiles: this.game.map.tiles
+        }
       );
     }
     if (this.perchedCrows.length > 0) {
@@ -8366,6 +8402,44 @@ export class IsoSceneView {
 
       // 4c. Render Perched / Spooked Fence Crows (auto-upgrades to 3D `kruk_ostrze` sprite sheet when available)
       const crow3DSpec = getAmbientCrow3DSpec();
+      for (const f of this.ambientFauna) {
+        if (f.state === 'gone' || f.alpha <= 0.02) continue;
+        const spec = getAmbientFauna3DSpec(f.kind);
+        if (!spec) continue;
+        const role: SpriteSheet3DClipRole =
+          f.state === 'flee'
+            ? 'run'
+            : f.state === 'walk'
+              ? 'walk'
+              : f.state === 'alert'
+                ? 'idle_fidget'
+                : 'idle';
+        const clip = spec.clips[role] ?? spec.clips.idle;
+        if (!clip) continue;
+        this.loadSpriteSheet3DClip(clip.albedoUrl, clip);
+        const loaded = this.spriteSheet3DClipCache.get(clip.albedoUrl);
+        if (!loaded || loaded.albedoFrames.length === 0) continue;
+        const rotF = toRotatedContinuous(f.x, f.y, mapW, mapH, this.rotation);
+        const scrF = gridToScreen(rotF.rx, rotF.ry, f.z);
+        const bDir = mapIsoDirection8ToBlenderDir(((f.dir3D + this.rotation * 2) % 8) as Direction8);
+        const dirIdx = Math.max(0, clip.directions.indexOf(bDir));
+        const frames = loaded.albedoFrames[dirIdx] ?? loaded.albedoFrames[0];
+        if (!frames || frames.length === 0) continue;
+        const rawIdx = Math.floor(f.stateTimer * clip.fps);
+        const fIdx = clip.loop ? rawIdx % frames.length : Math.min(frames.length - 1, rawIdx);
+        const shadowRx = f.kind === 'deer' ? 16 * f.scale : f.kind === 'chicken' ? 8 * f.scale : 7 * f.scale;
+        this.lightingOverlayGraphics
+          .ellipse(scrF.x, scrF.y + 1, shadowRx, shadowRx * 0.42)
+          .fill({ color: 0x050608, alpha: 0.34 * f.alpha });
+        const sp = this.displayPool.sprite(frames[fIdx]);
+        const dirAnchorY = spec.anchorYByDir?.[bDir] ?? spec.anchorY;
+        sp.anchor.set(spec.anchorX, dirAnchorY);
+        sp.position.set(scrF.x, scrF.y);
+        sp.scale.set(spec.frameScale * f.scale);
+        sp.alpha = f.alpha;
+        sp.zIndex = scrF.y;
+        this.sortedObjectLayer.addChild(sp);
+      }
       for (const c of this.perchedCrows) {
         const cx = Math.max(0, Math.min(mapW - 1, Math.floor(c.x)));
         const cy = Math.max(0, Math.min(mapH - 1, Math.floor(c.y)));
