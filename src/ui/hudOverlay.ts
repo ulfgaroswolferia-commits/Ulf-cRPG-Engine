@@ -298,6 +298,7 @@ export class HudOverlay {
       !e.metaKey &&
       this.game.combatState.activeTurnActorId === this.game.player.id &&
       !this.game.isSequentialEnemyTurnActive &&
+      !this.game.isCombatAnimationLocked() &&
       (e.code === 'Space' || e.key === ' ')
     ) {
       e.preventDefault?.();

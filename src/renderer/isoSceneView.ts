@@ -1083,6 +1083,8 @@ export class IsoSceneView {
   private dialogueFocusActorId: string | null = null;
   private preDialogueZoom: number | null = null;
   private combatFocusActorId: string | null = null;
+  private combatZoomPunchBase: number | null = null;
+  private combatZoomPunchRestoreTimer = 0;
   private lastFrameDt = 1 / 60;
   private readonly propOcclusionAlpha = new Map<string, number>();
   private frameOcclusionTargets: Array<{ x: number; y: number; orderIndex: number }> = [];
@@ -1312,6 +1314,7 @@ export class IsoSceneView {
   private readonly keysDown = new Set<string>();
   private inputAbortController: AbortController | null = null;
   private unsubscribeCombatAttack: (() => void) | null = null;
+  private unsubscribeCombatSwing: (() => void) | null = null;
   private isDestroyed = false;
   private lastRenderedMapId = '';
   private cachedFloorTintKey = '';
@@ -1352,6 +1355,22 @@ export class IsoSceneView {
     this.game = game;
     this.onUiStateChange = onUiStateChange;
 
+    this.unsubscribeCombatSwing = this.game.addCombatSwingListener((evt) => {
+      if (!evt.isProjectile) return;
+      const missOffsetX = evt.isMiss ? (Math.random() - 0.5) * 0.55 : 0;
+      const missOffsetY = evt.isMiss ? (Math.random() - 0.5) * 0.55 : 0;
+      this.spawnProjectileVfx(
+        evt.attacker.x,
+        evt.attacker.y,
+        evt.attacker.z,
+        evt.target.x + missOffsetX,
+        evt.target.y + missOffsetY,
+        evt.target.z,
+        evt.isMiss ? 0x94a3b8 : evt.isHeavy ? 0xf5c451 : 0xdbe4ee,
+        evt.isMiss ? 4.0 : 0
+      );
+    });
+
     this.unsubscribeCombatAttack = this.game.addCombatAttackListener((evt) => {
       const impact = classifyCombatImpact(evt.outcome);
       const vfxKind = resolveCombatAttackVfxKind(
@@ -1366,6 +1385,9 @@ export class IsoSceneView {
       );
       const emitAttackStrike = (color: number, widthScale: number, isMiss: boolean): void => {
         if (vfxKind === 'projectile') {
+          if (evt.projectileLaunchedAtSwing) {
+            return;
+          }
           const missOffsetX = isMiss ? (Math.random() - 0.5) * 0.55 : 0;
           const missOffsetY = isMiss ? (Math.random() - 0.5) * 0.55 : 0;
           this.spawnProjectileVfx(
@@ -1405,7 +1427,7 @@ export class IsoSceneView {
 
       if (impact === 'parry') {
         if (!this.reducedMotion) {
-          this.hitStopTimer = Math.max(this.hitStopTimer, 0.05);
+          this.hitStopTimer = Math.max(this.hitStopTimer, 0.055);
         }
         this.triggerScreenShake(95, 2.2);
         this.spawnParrySparks(evt.target.x, evt.target.y, evt.target.z + 0.85);
@@ -1421,11 +1443,12 @@ export class IsoSceneView {
         name: evt.target.recipe?.name
       });
 
-      if (impact === 'critical') {
+      if (impact === 'critical' || targetDead) {
         if (!this.reducedMotion) {
-          this.hitStopTimer = Math.max(this.hitStopTimer, 0.085);
+          this.hitStopTimer = Math.max(this.hitStopTimer, 0.11);
+          this.triggerCombatZoomPunch(0.04, 0.24);
         }
-        this.triggerScreenShake(220, 4.8);
+        this.triggerScreenShake(targetDead ? 245 : 220, targetDead ? 5.4 : 4.8);
         this.spawnCombatHitVfx(
           evt.target.x,
           evt.target.y,
@@ -1435,9 +1458,9 @@ export class IsoSceneView {
           evt.target.x - evt.attacker.x,
           evt.target.y - evt.attacker.y
         );
-        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.15 : 0.85);
+        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.18 : 0.85);
         this.hitFlashTimers.set(evt.target.id, { life: 0, maxLife: 0.14, color: 0xffe08a });
-        this.spawnShockwaveRing(evt.target.x, evt.target.y, evt.target.z, 34, 0xd97706);
+        this.spawnShockwaveRing(evt.target.x, evt.target.y, evt.target.z, targetDead ? 38 : 34, 0xd97706);
         emitAttackStrike(0xf5c451, 1.45, false);
         return;
       }
@@ -1456,8 +1479,8 @@ export class IsoSceneView {
         evt.target.x - evt.attacker.x,
         evt.target.y - evt.attacker.y
       );
-      if (targetDead || evt.outcome.damageDealt >= 6) {
-        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.05 : 0.65);
+      if (evt.outcome.damageDealt >= 6) {
+        this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, 0.65);
       }
       this.hitFlashTimers.set(evt.target.id, { life: 0, maxLife: 0.1, color: 0xfff2e0 });
       emitAttackStrike(0xdbe4ee, 1.0, false);
@@ -1563,6 +1586,17 @@ export class IsoSceneView {
         const viewportW = this.app.screen?.width || window.innerWidth || 1280;
         const viewportH = this.app.screen?.height || window.innerHeight || 720;
 
+        // Restore temporary cinematic combat zoom punch (+4% on crits/kills)
+        if (this.combatZoomPunchRestoreTimer > 0) {
+          this.combatZoomPunchRestoreTimer -= dt;
+          if (this.combatZoomPunchRestoreTimer <= 0 && this.combatZoomPunchBase !== null) {
+            if (!this.dialogueFocusActorId) {
+              this.targetZoom = this.combatZoomPunchBase;
+            }
+            this.combatZoomPunchBase = null;
+          }
+        }
+
         // Smooth frame-rate independent zoom transition anchored under mouse cursor (or screen center)
         if (Math.abs(this.targetZoom - this.zoom) > 0.001) {
           const prevZoom = this.zoom;
@@ -1589,6 +1623,7 @@ export class IsoSceneView {
         const prevCombatActive = this.game.combatState.active;
         const prevPendingCombatConfirm = this.game.pendingCombatConfirmation;
         const prevStealthActive = this.game.isStealthActive;
+        const prevAnimLocked = this.game.isCombatAnimationLocked();
 
         // 1. Update game simulation first so render uses fresh actor positions
         this.game.update(dt);
@@ -1608,7 +1643,8 @@ export class IsoSceneView {
           this.game.activeDialogue !== prevDialogue ||
           this.game.combatState.active !== prevCombatActive ||
           this.game.pendingCombatConfirmation !== prevPendingCombatConfirm ||
-          this.game.isStealthActive !== prevStealthActive
+          this.game.isStealthActive !== prevStealthActive ||
+          this.game.isCombatAnimationLocked() !== prevAnimLocked
         ) {
           this.onUiStateChange?.();
         }
@@ -3331,6 +3367,8 @@ export class IsoSceneView {
     this.spriteSheet3DPreloadQueue.length = 0;
     this.unsubscribeCombatAttack?.();
     this.unsubscribeCombatAttack = null;
+    this.unsubscribeCombatSwing?.();
+    this.unsubscribeCombatSwing = null;
     this.inputAbortController?.abort();
     this.inputAbortController = null;
 
@@ -5200,6 +5238,15 @@ export class IsoSceneView {
         size: 1.7 + Math.random() * 1.1
       });
     }
+  }
+
+  public triggerCombatZoomPunch(deltaZoom = 0.04, durationSec = 0.24): void {
+    if (this.reducedMotion || this.dialogueFocusActorId || deltaZoom <= 0) return;
+    if (this.combatZoomPunchBase === null) {
+      this.combatZoomPunchBase = this.targetZoom;
+    }
+    this.targetZoom = Math.min(1.65, Math.max(this.targetZoom, this.combatZoomPunchBase + deltaZoom));
+    this.combatZoomPunchRestoreTimer = Math.max(this.combatZoomPunchRestoreTimer, durationSec);
   }
 
   public triggerScreenShake(durationMs = 150, intensityPx = 3.2): void {

@@ -136,6 +136,22 @@ export interface CombatAttackEvent {
   attacker: ActorEntity;
   target: ActorEntity;
   outcome: CombatAttackOutcome;
+  /** True when the projectile arrow was already fired at Swing frame 0 (Impact Frame fires hit VFX only). */
+  projectileLaunchedAtSwing?: boolean;
+}
+
+export interface CombatSwingEvent {
+  attacker: ActorEntity;
+  target: ActorEntity;
+  isProjectile: boolean;
+  isHeavy: boolean;
+  isMiss: boolean;
+  weaponCategory?: string;
+}
+
+export interface PendingCombatImpact {
+  delaySec: number;
+  fire: () => void;
 }
 
 export type LogSeverity = 'info' | 'important' | 'critical' | 'combat';
@@ -436,6 +452,12 @@ export class CrpgGameState {
   public player!: ActorEntity;
   public readonly npcs: ActorEntity[] = [];
   public onCombatAttackResolved?: (event: CombatAttackEvent) => void;
+  public onCombatAttackSwing?: (event: CombatSwingEvent) => void;
+  public combatAnimLockTimer = 0;
+  public enemyTurnSpeedMultiplier = 1.0;
+  public isEnemyTurnFastForwardHeld = false;
+  private readonly combatSwingListeners = new Set<(event: CombatSwingEvent) => void>();
+  private readonly pendingCombatImpacts: PendingCombatImpact[] = [];
   public getCombatQuickBeltSlots?: () => Array<CombatQuickBeltSlot | null>;
   public onUseCombatQuickBeltSlot?: (slotIndex: number) => boolean;
   public isStealthActive = false;
@@ -488,6 +510,63 @@ export class CrpgGameState {
     return () => {
       this.combatAttackListeners.delete(listener);
     };
+  }
+
+  public addCombatSwingListener(listener: (event: CombatSwingEvent) => void): () => void {
+    this.combatSwingListeners.add(listener);
+    return () => {
+      this.combatSwingListeners.delete(listener);
+    };
+  }
+
+  public triggerCombatAttackSwing(event: CombatSwingEvent): void {
+    for (const listener of this.combatSwingListeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        console.error('Error in combat swing listener:', err);
+      }
+    }
+    this.onCombatAttackSwing?.(event);
+  }
+
+  public scheduleCombatImpact(delaySec: number, fire: () => void): void {
+    if (delaySec <= 0.001) {
+      fire();
+      return;
+    }
+    this.pendingCombatImpacts.push({ delaySec, fire });
+  }
+
+  public flushPendingCombatImpacts(): void {
+    while (this.pendingCombatImpacts.length > 0) {
+      const next = this.pendingCombatImpacts.shift();
+      try {
+        next?.fire();
+      } catch (err) {
+        console.error('Error flushing combat impact:', err);
+      }
+    }
+  }
+
+  public isCombatAnimationLocked(): boolean {
+    return this.combatAnimLockTimer > 0.01 || this.pendingCombatImpacts.length > 0;
+  }
+
+  public getEffectiveEnemyTurnSpeed(): number {
+    if (this.isEnemyTurnFastForwardHeld) {
+      return Math.max(2.0, this.enemyTurnSpeedMultiplier);
+    }
+    return Math.max(0.5, this.enemyTurnSpeedMultiplier);
+  }
+
+  public getAliveHostileCount(): number {
+    let count = 0;
+    for (let i = 0; i < this.npcs.length; i++) {
+      const n = this.npcs[i];
+      if (n.combat && n.combat.isAlive && n.combat.isHostile) count++;
+    }
+    return count;
   }
 
   public triggerCombatAttackResolved(event: CombatAttackEvent): void {
@@ -2584,7 +2663,10 @@ export class CrpgGameState {
     }
 
     // Trigger visual animation timers (native 3D models use full Blender clip duration @ native FPS)
-    const nextVariant = pickNextAttackVariant(this.player.attackVariant);
+    const nextVariant: 0 | 1 | 2 =
+      outcome.critical || outcome.targetDefeated
+        ? 2
+        : pickNextAttackVariant(this.player.attackVariant);
     this.player.attackVariant = nextVariant;
     const attackRole = nextVariant === 1 ? 'attack_2' : nextVariant === 2 ? 'attack_3' : 'attack';
     const playerAttackDur = this.resolveCombatClipDuration(this.player, attackRole, 0.22);
@@ -2594,43 +2676,80 @@ export class CrpgGameState {
     this.player.attackTargetY = enemy.y;
 
     const enemyHitDur = this.resolveCombatClipDuration(enemy, 'hit', 0.18);
-    enemy.hitRecoilTimer = enemyHitDur;
-    enemy.hitRecoilMaxTimer = enemyHitDur;
-    enemy.hitFromX = this.player.x;
-    enemy.hitFromY = this.player.y;
-    if (outcome.hit) {
-      enemy.damageFlashTimer = 0.20;
-    }
-    if (outcome.targetDefeated) {
-      enemy.deathAnimTimer = 0.45;
-    }
+    const enemyDeathDur = outcome.targetDefeated
+      ? this.resolveCombatClipDuration(enemy, 'death', 0.55)
+      : 0;
+    const weaponCat = playerSnap.derived.weaponProfile.category;
+    const mainHandLower = (this.player.recipe.equipment?.mainHand ?? '').toLowerCase();
+    const isProjectile =
+      playerSnap.derived.weaponProfile.maxRange > 2 ||
+      /bow|luk|łuk|crossbow|kusza|sling/.test(mainHandLower);
+    const distTiles = Math.hypot(enemy.x - this.player.x, enemy.y - this.player.y);
+    const impactDelaySec = isProjectile
+      ? Math.min(0.45, Math.max(0.16, distTiles * 0.055))
+      : playerAttackDur > 0.28
+        ? playerAttackDur * 0.42
+        : 0;
 
-    // Procedural Web Audio playback
-    const audio = CombatAudioEngine.getInstance();
-    if (!outcome.hit) {
-      audio.playSound('miss_whoosh');
-    } else {
-      if (outcome.critical) {
-        audio.playSound('critical_boom');
-      } else if (outcome.mitigatedByArmor > 0 && rng() < 0.65) {
-        audio.playSound('armor_clang');
-      } else if (playerSnap.derived.weaponProfile.category === 'blades') {
-        audio.playSound('slash_blade');
-      } else if (playerSnap.derived.weaponProfile.category === 'axes_blunt') {
-        audio.playSound('blunt_hit');
-      } else {
-        audio.playSound('flesh_impact');
-      }
-      if (outcome.targetDefeated) {
-        audio.playSound('death_gasp');
-      }
-    }
-
-    this.triggerCombatAttackResolved({
+    // Frame 0 (Swing): anticipation audio + ballistic arrow launch
+    this.triggerCombatAttackSwing({
       attacker: this.player,
       target: enemy,
-      outcome
+      isProjectile,
+      isHeavy: Boolean(outcome.critical || outcome.targetDefeated || nextVariant === 2),
+      isMiss: !outcome.hit,
+      weaponCategory: weaponCat
     });
+
+    if (playerAttackDur > 0.28 || isProjectile) {
+      const lockDur = Math.max(playerAttackDur, impactDelaySec + enemyDeathDur * 0.65);
+      this.combatAnimLockTimer = Math.max(this.combatAnimLockTimer, lockDur);
+    }
+
+    const firePlayerImpact = (): void => {
+      if (outcome.hit || outcome.mitigatedByArmor > 0) {
+        enemy.hitRecoilTimer = enemyHitDur;
+        enemy.hitRecoilMaxTimer = enemyHitDur;
+        enemy.hitFromX = this.player.x;
+        enemy.hitFromY = this.player.y;
+      }
+      if (outcome.hit) {
+        enemy.damageFlashTimer = 0.2;
+      }
+      if (outcome.targetDefeated) {
+        enemy.deathAnimTimer = enemyDeathDur;
+      }
+
+      // Procedural Web Audio playback at exact Impact Frame
+      const audio = CombatAudioEngine.getInstance();
+      if (!outcome.hit) {
+        audio.playSound('miss_whoosh');
+      } else {
+        if (outcome.critical) {
+          audio.playSound('critical_boom');
+        } else if (outcome.mitigatedByArmor > 0 && rng() < 0.65) {
+          audio.playSound('armor_clang');
+        } else if (weaponCat === 'blades') {
+          audio.playSound('slash_blade');
+        } else if (weaponCat === 'axes_blunt') {
+          audio.playSound('blunt_hit');
+        } else {
+          audio.playSound('flesh_impact');
+        }
+        if (outcome.targetDefeated) {
+          audio.playSound('death_gasp');
+        }
+      }
+
+      this.triggerCombatAttackResolved({
+        attacker: this.player,
+        target: enemy,
+        outcome,
+        projectileLaunchedAtSwing: isProjectile
+      });
+    };
+
+    this.scheduleCombatImpact(impactDelaySec, firePlayerImpact);
 
     if (outcome.targetDefeated) {
       this.handleEnemyDefeated(enemy, playerSnap.derived.weaponProfile.category);
@@ -3196,6 +3315,13 @@ export class CrpgGameState {
       return;
     }
 
+    // Wait for player's last 1:1 swing/death animation to complete before the first enemy acts
+    if (this.combatAnimLockTimer > 0.01 && this.currentEnemyTurnPhase === 'move' && this.currentEnemyAttacksThisTurn === 0) {
+      return;
+    }
+
+    const turnDt = dtSeconds * this.getEffectiveEnemyTurnSpeed();
+
     const currentEnemyId = this.combatState.activeTurnActorId;
     const enemy = this.npcs.find((n) => n.id === currentEnemyId);
     if (!enemy || !enemy.combat || !enemy.combat.isAlive) {
@@ -3211,7 +3337,7 @@ export class CrpgGameState {
             /(utopiec|topielec|herszt|wodz|wódz|olbrzym|golem)/.test(hay)
           ? 0.86
           : 1.0;
-      this.updateActorMovement(enemy, dtSeconds, this.enemyCombatMoveSpeed * speedMult, false);
+      this.updateActorMovement(enemy, turnDt, this.enemyCombatMoveSpeed * speedMult, false);
       if (!enemy.isMoving) {
         this.currentEnemyTurnPhase = 'pause_before_attack';
         this.enemyTurnPhaseTimer = Math.max(0.08, 0.35 * this.enemyCombatPauseScale);
@@ -3223,8 +3349,11 @@ export class CrpgGameState {
       this.currentEnemyTurnPhase === 'pause_before_attack' ||
       this.currentEnemyTurnPhase === 'pause_after_attack'
     ) {
-      this.enemyTurnPhaseTimer -= dtSeconds;
-      if (this.enemyTurnPhaseTimer <= 0) {
+      this.enemyTurnPhaseTimer -= turnDt;
+      const stillAnimatingAttack =
+        this.currentEnemyTurnPhase === 'pause_after_attack' &&
+        ((enemy.attackAnimTimer ?? 0) > 0.02 || this.pendingCombatImpacts.length > 0);
+      if (this.enemyTurnPhaseTimer <= 0 && !stillAnimatingAttack) {
         const freshEnemySnap = this.getActorCombatant(enemy);
         const freshPlayerSnap = this.getActorCombatant(this.player);
         const dist = Math.hypot(this.player.tileX - enemy.tileX, this.player.tileY - enemy.tileY);
@@ -3243,7 +3372,8 @@ export class CrpgGameState {
             return;
           }
           this.currentEnemyTurnPhase = 'pause_after_attack';
-          this.enemyTurnPhaseTimer = Math.max(0.1, 0.4 * this.enemyCombatPauseScale);
+          const clipTail = Math.max(0.4 * this.enemyCombatPauseScale, (enemy.attackAnimTimer ?? 0) + 0.08);
+          this.enemyTurnPhaseTimer = Math.max(0.12, clipTail);
         } else {
           this.onEnemyCombatTurnEnded(enemy, this.currentEnemyAttacksThisTurn);
           this.startNextQueuedEnemyTurn();
@@ -3379,42 +3509,68 @@ export class CrpgGameState {
     enemy.attackTargetY = this.player.y;
 
     const playerHitDur = this.resolveCombatClipDuration(this.player, 'hit', 0.18);
-    this.player.hitRecoilTimer = playerHitDur;
-    this.player.hitRecoilMaxTimer = playerHitDur;
-    this.player.hitFromX = enemy.x;
-    this.player.hitFromY = enemy.y;
-    if (out.hit) {
-      this.player.damageFlashTimer = 0.2;
-    }
+    const weaponDef = freshEnemySnap.derived.weaponProfile;
+    const isProjectile =
+      weaponDef.maxRange > 2 ||
+      /bow|luk|łuk|crossbow|kusza/.test((enemy.recipe.equipment?.mainHand ?? '').toLowerCase());
+    const distTiles = Math.hypot(this.player.x - enemy.x, this.player.y - enemy.y);
+    const impactDelaySec = isProjectile
+      ? Math.min(0.45, Math.max(0.16, distTiles * 0.055))
+      : enemyAttackDur > 0.28
+        ? enemyAttackDur * 0.42
+        : 0;
 
-    const audio = CombatAudioEngine.getInstance();
-    if (!out.hit) {
-      audio.playSound('miss_whoosh');
-    } else {
-      const weaponDef = freshEnemySnap.derived.weaponProfile;
-      const isBlade =
-        weaponDef.category === 'blades' ||
-        weaponDef.label.toLowerCase().includes('miecz') ||
-        weaponDef.label.toLowerCase().includes('topór') ||
-        weaponDef.label.toLowerCase().includes('sztylet');
-
-      if (isBlade) {
-        audio.playSound('slash_blade');
-      }
-      if (out.critical) {
-        audio.playSound('critical_boom');
-      } else if (out.mitigatedByArmor > 0 && rng() < 0.65) {
-        audio.playSound('armor_clang');
-      } else if (!isBlade) {
-        audio.playSound('flesh_impact');
-      }
-    }
-
-    this.triggerCombatAttackResolved({
+    this.triggerCombatAttackSwing({
       attacker: enemy,
       target: this.player,
-      outcome: out
+      isProjectile,
+      isHeavy: Boolean(out.critical),
+      isMiss: !out.hit,
+      weaponCategory: weaponDef.category
     });
+
+    const fireEnemyImpact = (): void => {
+      if (out.hit || out.mitigatedByArmor > 0) {
+        this.player.hitRecoilTimer = playerHitDur;
+        this.player.hitRecoilMaxTimer = playerHitDur;
+        this.player.hitFromX = enemy.x;
+        this.player.hitFromY = enemy.y;
+      }
+      if (out.hit) {
+        this.player.damageFlashTimer = 0.2;
+      }
+
+      const audio = CombatAudioEngine.getInstance();
+      if (!out.hit) {
+        audio.playSound('miss_whoosh');
+      } else {
+        const isBlade =
+          weaponDef.category === 'blades' ||
+          weaponDef.label.toLowerCase().includes('miecz') ||
+          weaponDef.label.toLowerCase().includes('topór') ||
+          weaponDef.label.toLowerCase().includes('sztylet');
+
+        if (isBlade) {
+          audio.playSound('slash_blade');
+        }
+        if (out.critical) {
+          audio.playSound('critical_boom');
+        } else if (out.mitigatedByArmor > 0 && rng() < 0.65) {
+          audio.playSound('armor_clang');
+        } else if (!isBlade) {
+          audio.playSound('flesh_impact');
+        }
+      }
+
+      this.triggerCombatAttackResolved({
+        attacker: enemy,
+        target: this.player,
+        outcome: out,
+        projectileLaunchedAtSwing: isProjectile
+      });
+    };
+
+    this.scheduleCombatImpact(impactDelaySec, fireEnemyImpact);
 
     if (this.player.combat!.hp <= 0) {
       this.handlePlayerDefeated();
@@ -4624,9 +4780,28 @@ export class CrpgGameState {
   }
 
   public update(dtSeconds: number): void {
+    const enemyAnimScale = this.isSequentialEnemyTurnActive ? this.getEffectiveEnemyTurnSpeed() : 1.0;
     this.tickActorAnimTimers(this.player, dtSeconds);
     for (let i = 0; i < this.npcs.length; i++) {
-      this.tickActorAnimTimers(this.npcs[i], dtSeconds);
+      this.tickActorAnimTimers(this.npcs[i], dtSeconds * enemyAnimScale);
+    }
+
+    if (this.combatAnimLockTimer > 0) {
+      this.combatAnimLockTimer = Math.max(0, this.combatAnimLockTimer - dtSeconds * enemyAnimScale);
+    }
+    if (this.pendingCombatImpacts.length > 0) {
+      const impactDt = dtSeconds * enemyAnimScale;
+      for (let i = this.pendingCombatImpacts.length - 1; i >= 0; i--) {
+        this.pendingCombatImpacts[i].delaySec -= impactDt;
+        if (this.pendingCombatImpacts[i].delaySec <= 0) {
+          const item = this.pendingCombatImpacts.splice(i, 1)[0];
+          try {
+            item.fire();
+          } catch (err) {
+            console.error('Error firing pending combat impact:', err);
+          }
+        }
+      }
     }
 
     if (this.player.speechBubbleTimer && this.player.speechBubbleTimer > 0) {
@@ -4784,7 +4959,7 @@ export class CrpgGameState {
     }
   }
 
-  private resolveCombatClipDuration(
+  protected resolveCombatClipDuration(
     actor: ActorEntity,
     role: SpriteSheet3DClipRole,
     fallbackSec: number
