@@ -149,3 +149,94 @@ export function resolveActorSpriteOrientation(
       : fallbackMirrorX;
   return { view, mirrorX };
 }
+
+export interface Preload3DActorInput extends CustomActorLookup {
+  tileX: number;
+  tileY: number;
+  isHostile?: boolean;
+  isAlive?: boolean;
+}
+
+export interface Map3DPreloadPlan {
+  /** Stage 1 (curtain blocking): idle + walk clips for player & map actors. */
+  essential: Array<{ cacheKey: string; clip: SpriteSheet3DClipSpec }>;
+  /** Stage 2 (idle/combat warmup): run + attack + hit + death for player & nearest hostiles (VRAM-capped). */
+  combatWarmup: Array<{ cacheKey: string; clip: SpriteSheet3DClipSpec }>;
+}
+
+const STAGE1_ESSENTIAL_ROLES: readonly SpriteSheet3DClipRole[] = ['idle', 'walk'];
+const STAGE2_COMBAT_ROLES: readonly SpriteSheet3DClipRole[] = [
+  'idle_combat',
+  'run',
+  'attack',
+  'attack_2',
+  'attack_3',
+  'hit',
+  'death'
+];
+
+/**
+ * Computes a deduplicated two-stage 3D sprite-sheet preload plan for the current map,
+ * enforcing a strict mobile VRAM cap on background combat warm-up actors.
+ */
+export function selectMap3DPreloadClips(
+  player: Preload3DActorInput,
+  npcs: readonly Preload3DActorInput[],
+  options?: { isMobilePerfProfile?: boolean; maxMobileHostiles?: number; maxDesktopHostiles?: number }
+): Map3DPreloadPlan {
+  const isMobile = Boolean(options?.isMobilePerfProfile);
+  const maxHostiles = isMobile
+    ? (options?.maxMobileHostiles ?? 4)
+    : (options?.maxDesktopHostiles ?? 12);
+
+  const essentialMap = new Map<string, SpriteSheet3DClipSpec>();
+  const combatMap = new Map<string, SpriteSheet3DClipSpec>();
+
+  const pushRoles = (
+    actor: Preload3DActorInput,
+    roles: readonly SpriteSheet3DClipRole[],
+    dest: Map<string, SpriteSheet3DClipSpec>
+  ): void => {
+    const spec = resolveCustomActorSprite(actor);
+    if (!spec?.spriteSheet3D) return;
+    for (const role of roles) {
+      const clip = spec.spriteSheet3D.clips[role];
+      if (clip && !dest.has(clip.albedoUrl)) {
+        dest.set(clip.albedoUrl, clip);
+      }
+    }
+  };
+
+  // Stage 1: player + all living NPCs on the map (idle + walk)
+  pushRoles(player, STAGE1_ESSENTIAL_ROLES, essentialMap);
+  for (const npc of npcs) {
+    if (npc.isAlive === false) continue;
+    pushRoles(npc, STAGE1_ESSENTIAL_ROLES, essentialMap);
+  }
+
+  // Stage 2: player + nearest living hostiles (capped for mobile VRAM safety)
+  pushRoles(player, STAGE2_COMBAT_ROLES, combatMap);
+  const nearestHostiles = npcs
+    .filter((npc) => npc.isHostile && npc.isAlive !== false)
+    .slice()
+    .sort((a, b) => {
+      const da = Math.abs(a.tileX - player.tileX) + Math.abs(a.tileY - player.tileY);
+      const db = Math.abs(b.tileX - player.tileX) + Math.abs(b.tileY - player.tileY);
+      return da - db;
+    })
+    .slice(0, maxHostiles);
+
+  for (const hostile of nearestHostiles) {
+    pushRoles(hostile, STAGE2_COMBAT_ROLES, combatMap);
+  }
+
+  // Never duplicate clips already in Stage 1
+  for (const key of essentialMap.keys()) {
+    combatMap.delete(key);
+  }
+
+  return {
+    essential: Array.from(essentialMap.entries()).map(([cacheKey, clip]) => ({ cacheKey, clip })),
+    combatWarmup: Array.from(combatMap.entries()).map(([cacheKey, clip]) => ({ cacheKey, clip }))
+  };
+}

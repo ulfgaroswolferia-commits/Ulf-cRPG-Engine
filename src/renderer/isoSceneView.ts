@@ -48,6 +48,7 @@ import {
   registerCustomActorSprite,
   resolveActorSpriteOrientation,
   resolveCustomActorSprite,
+  selectMap3DPreloadClips,
   type CustomActorSpriteSpec,
   type SpriteSheet3DClipRole,
   type SpriteSheet3DClipSpec
@@ -1586,6 +1587,12 @@ export class IsoSceneView {
             }
           }
         }
+        if (this.game.combatState.active && !this.lastCombatWarmupActive) {
+          this.lastCombatWarmupActive = true;
+          this.scheduleCombat3DWarmup({ immediate: true });
+        } else if (!this.game.combatState.active && this.lastCombatWarmupActive) {
+          this.lastCombatWarmupActive = false;
+        }
         if (!this.game.combatState.active && this.pendingTouchCombatPreview) {
           this.pendingTouchCombatPreview = null;
         }
@@ -2663,13 +2670,130 @@ export class IsoSceneView {
   }
 
   private readonly spriteSheet3DPreloadQueue: Array<{ cacheKey: string; clip: SpriteSheet3DClipSpec }> = [];
+  private readonly spriteSheet3DInFlightPromises = new Map<string, Promise<void>>();
   private spriteSheet3DPreloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastCombatWarmupActive = false;
+
+  private getMax3DSpriteSheetBudget(): number {
+    return this.isMobilePerfProfile ? 24 : 56;
+  }
+
+  private isSaveDataConnection(): boolean {
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } })?.connection;
+    if (!conn) return false;
+    return Boolean(conn.saveData || conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g');
+  }
+
+  private buildCurrentMap3DPreloadPlan() {
+    const player = this.game.player;
+    return selectMap3DPreloadClips(
+      {
+        id: player.id,
+        name: player.recipe?.name,
+        title: player.recipe?.title,
+        isPlayer: true,
+        mainHand: player.recipe?.equipment?.mainHand ?? undefined,
+        tileX: player.tileX,
+        tileY: player.tileY,
+        isAlive: true
+      },
+      this.game.npcs.map((npc) => ({
+        id: npc.id,
+        name: npc.recipe?.name,
+        title: npc.recipe?.title,
+        isPlayer: false,
+        mainHand: npc.recipe?.equipment?.mainHand ?? undefined,
+        tileX: npc.tileX,
+        tileY: npc.tileY,
+        isHostile: Boolean(npc.combat?.isHostile),
+        isAlive: !npc.combat || npc.combat.isAlive
+      })),
+      { isMobilePerfProfile: this.isMobilePerfProfile }
+    );
+  }
+
+  /**
+   * Stage 1 (curtain blocking): preloads essential Idle + Walk 3D clips for the current map
+   * with a safety timeout and real progress callback so actors never pop in when the curtain lifts.
+   */
+  public async preloadMapEssential3DClips(opts?: {
+    timeoutMs?: number;
+    onProgress?: (loaded: number, total: number) => void;
+  }): Promise<{ loaded: number; total: number; timedOut: boolean }> {
+    const plan = this.buildCurrentMap3DPreloadPlan();
+    const total = plan.essential.length;
+    if (total === 0 || typeof Image === 'undefined') {
+      opts?.onProgress?.(total, total);
+      return { loaded: total, total, timedOut: false };
+    }
+
+    let loaded = 0;
+    const tasks = plan.essential.map(({ cacheKey, clip }) =>
+      this.loadSpriteSheet3DClip(cacheKey, clip).finally(() => {
+        loaded += 1;
+        opts?.onProgress?.(loaded, total);
+      })
+    );
+
+    const timeoutMs = opts?.timeoutMs ?? 2500;
+    let timedOut = false;
+    await Promise.race([
+      Promise.all(tasks),
+      new Promise<void>((resolve) => {
+        setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs);
+      })
+    ]);
+
+    return { loaded, total, timedOut };
+  }
+
+  /**
+   * Stage 2 (background idle queue or immediate on combat start): warms up Run + Attack + Hit + Death
+   * clips for the hero and nearest hostile actors while strictly respecting the mobile VRAM budget.
+   */
+  public scheduleCombat3DWarmup(opts?: { immediate?: boolean }): void {
+    const immediate = Boolean(opts?.immediate);
+    if (!immediate && this.isSaveDataConnection()) {
+      return;
+    }
+    const plan = this.buildCurrentMap3DPreloadPlan();
+    const maxBudget = this.getMax3DSpriteSheetBudget();
+
+    for (const { cacheKey, clip } of plan.combatWarmup) {
+      if (this.spriteSheet3DClipCache.has(cacheKey) || this.spriteSheet3DLoadingKeys.has(cacheKey)) {
+        continue;
+      }
+      const projectedCount =
+        this.spriteSheet3DClipCache.size +
+        this.spriteSheet3DLoadingKeys.size +
+        this.spriteSheet3DPreloadQueue.length;
+      if (projectedCount >= maxBudget) {
+        break;
+      }
+      if (immediate) {
+        void this.loadSpriteSheet3DClip(cacheKey, clip);
+      } else {
+        this.enqueueSpriteSheet3DPreload(cacheKey, clip);
+      }
+    }
+  }
 
   private enqueueSpriteSheet3DPreload(cacheKey: string, clip: SpriteSheet3DClipSpec): void {
     if (
       this.spriteSheet3DClipCache.has(cacheKey) ||
       this.spriteSheet3DLoadingKeys.has(cacheKey) ||
       this.spriteSheet3DPreloadQueue.some((item) => item.cacheKey === cacheKey)
+    ) {
+      return;
+    }
+    if (
+      this.spriteSheet3DClipCache.size +
+        this.spriteSheet3DLoadingKeys.size +
+        this.spriteSheet3DPreloadQueue.length >=
+      this.getMax3DSpriteSheetBudget()
     ) {
       return;
     }
@@ -2685,7 +2809,7 @@ export class IsoSceneView {
       this.spriteSheet3DPreloadTimer = null;
       const next = this.spriteSheet3DPreloadQueue.shift();
       if (next) {
-        this.loadSpriteSheet3DClip(next.cacheKey, next.clip);
+        void this.loadSpriteSheet3DClip(next.cacheKey, next.clip);
       }
       if (this.spriteSheet3DPreloadQueue.length > 0) {
         this.pumpSpriteSheet3DPreloadQueue();
@@ -2693,11 +2817,15 @@ export class IsoSceneView {
     }, 95);
   }
 
-  private loadSpriteSheet3DClip(cacheKey: string, clip: SpriteSheet3DClipSpec): void {
-    if (this.spriteSheet3DClipCache.has(cacheKey) || this.spriteSheet3DLoadingKeys.has(cacheKey)) {
-      return;
+  private loadSpriteSheet3DClip(cacheKey: string, clip: SpriteSheet3DClipSpec): Promise<void> {
+    if (this.spriteSheet3DClipCache.has(cacheKey)) {
+      return Promise.resolve();
     }
-    if (typeof Image === 'undefined') return;
+    const existing = this.spriteSheet3DInFlightPromises.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+    if (typeof Image === 'undefined') return Promise.resolve();
     this.spriteSheet3DLoadingKeys.add(cacheKey);
 
     const sliceSheet = (baseTex: Texture, scaleRatio: number): Texture[][] => {
@@ -2745,7 +2873,7 @@ export class IsoSceneView {
       }
     };
 
-    void loadImg(clip.albedoUrl)
+    const loadPromise = loadImg(clip.albedoUrl)
       .then(async (albedoImg) => {
         // Downscale oversized 4096x4096 sheets off-main-thread so low-end GPUs use ~25 MB instead of 64 MB per clip
         let scaleRatio = 1.0;
@@ -2798,7 +2926,11 @@ export class IsoSceneView {
       })
       .finally(() => {
         this.spriteSheet3DLoadingKeys.delete(cacheKey);
+        this.spriteSheet3DInFlightPromises.delete(cacheKey);
       });
+
+    this.spriteSheet3DInFlightPromises.set(cacheKey, loadPromise);
+    return loadPromise;
   }
 
   private getCustomActorTexturePair(
