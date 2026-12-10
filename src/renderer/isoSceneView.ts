@@ -12,7 +12,8 @@ import {
   registerAmbientFauna3DSpec,
   spawnAmbientFaunaForMap,
   updateAmbientFauna,
-  type AmbientFaunaEntity
+  type AmbientFaunaEntity,
+  type AmbientFaunaKind
 } from './ambientFaunaSystem';
 export { registerAmbientFauna3DSpec };
 import {
@@ -1352,6 +1353,7 @@ export class IsoSceneView {
   public getActorStatuses?: (actorId: string) => readonly string[];
   public onWeatherFlash?: (kind: 'thunder' | 'spark') => void;
   public onCrowSpooked?: () => void;
+  public onFaunaSpooked?: (kind: AmbientFaunaKind) => void;
   private readonly reducedMotion: boolean =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
@@ -4688,7 +4690,7 @@ export class IsoSceneView {
             phase: Math.random() * Math.PI * 2
           });
         }
-      } else if (fireProps.length > 0 && emberCount < 10 && roll < 0.38) {
+      } else if (fireProps.length > 0 && emberCount < (this.isMobilePerfProfile ? 6 : 12) && roll < 0.38) {
         // Delicate crackling sparks rising ONLY from lit campfires & torches
         const p = fireProps[Math.floor(Math.random() * fireProps.length)];
         if (p.isOpen) {
@@ -4736,7 +4738,7 @@ export class IsoSceneView {
         });
       } else if (
         this.cachedIsOutdoor &&
-        fireflyCount < 8 &&
+        fireflyCount < (this.isMobilePerfProfile ? 5 : 10) &&
         (this.timeOfDay === 'zmierzch' || this.timeOfDay === 'noc') &&
         roll < 0.7
       ) {
@@ -4899,7 +4901,9 @@ export class IsoSceneView {
       );
     }
     if (this.ambientFauna.length > 0 && !this.reducedMotion) {
-      updateAmbientFauna(
+      const isStormy =
+        this.game.activeWeather === 'rain' || this.game.activeWeather === 'spark_storm';
+      const faunaSpooks = updateAmbientFauna(
         this.ambientFauna,
         dt,
         this.game.player.x,
@@ -4909,8 +4913,15 @@ export class IsoSceneView {
           width: this.game.map.width,
           height: this.game.map.height,
           tiles: this.game.map.tiles
+        },
+        {
+          timeOfDay: this.timeOfDay,
+          isStormy
         }
       );
+      for (const ev of faunaSpooks) {
+        this.onFaunaSpooked?.(ev.kind);
+      }
     }
     if (this.perchedCrows.length > 0) {
       const spookEvents = updatePerchedCrows(

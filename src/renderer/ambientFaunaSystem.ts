@@ -222,15 +222,29 @@ export function spawnAmbientFaunaForMap(
  * Advances ambient ground fauna AI: gentle idle/pecking/grazing, alert startled pose,
  * and player-proximity scatter/flee behavior.
  */
+export interface AmbientFaunaSpookEvent {
+  entity: AmbientFaunaEntity;
+  kind: AmbientFaunaKind;
+}
+
+export interface AmbientFaunaEnvironment {
+  timeOfDay?: 'swit' | 'dzien' | 'zmierzch' | 'noc';
+  isStormy?: boolean;
+}
+
 export function updateAmbientFauna(
   entities: AmbientFaunaEntity[],
   dtSec: number,
   playerX: number,
   playerY: number,
   playerStealth: boolean,
-  map?: AmbientFaunaMapLike
-): void {
+  map?: AmbientFaunaMapLike,
+  env?: AmbientFaunaEnvironment
+): AmbientFaunaSpookEvent[] {
   const dt = Math.min(0.1, Math.max(0, dtSec));
+  const isNight = env?.timeOfDay === 'noc';
+  const isStormy = Boolean(env?.isStormy);
+  const spookEvents: AmbientFaunaSpookEvent[] = [];
 
   for (const e of entities) {
     if (e.state === 'gone') continue;
@@ -241,7 +255,8 @@ export function updateAmbientFauna(
     const dist = Math.hypot(dx, dy);
 
     if (e.kind === 'rat') {
-      const spookR = playerStealth ? 1.8 : 3.2;
+      const baseSpookR = playerStealth ? 1.8 : 3.2;
+      const spookR = isNight ? baseSpookR * 0.78 : baseSpookR;
       if (e.state !== 'flee' && dist <= spookR) {
         const len = Math.max(0.001, dist);
         const speed = 3.5;
@@ -250,6 +265,7 @@ export function updateAmbientFauna(
         e.dir3D = velocityToDir8(e.vx, e.vy);
         e.state = 'flee';
         e.stateTimer = 0;
+        spookEvents.push({ entity: e, kind: 'rat' });
       } else if (e.state === 'flee') {
         e.x += e.vx * dt;
         e.y += e.vy * dt;
@@ -257,6 +273,32 @@ export function updateAmbientFauna(
         if (e.stateTimer >= 2.4) {
           e.state = 'gone';
         }
+      } else if (isNight && e.state === 'walk') {
+        const nx = e.x + e.vx * dt;
+        const ny = e.y + e.vy * dt;
+        const withinHome = Math.hypot(nx - e.homeX, ny - e.homeY) <= 2.2;
+        if (withinHome && (!map || isTileWalkable(map, Math.floor(nx), Math.floor(ny)))) {
+          e.x = nx;
+          e.y = ny;
+        } else {
+          e.state = 'idle';
+          e.stateTimer = 0;
+        }
+        if (e.stateTimer >= 1.1) {
+          e.vx = 0;
+          e.vy = 0;
+          e.state = 'idle';
+          e.stateTimer = 0;
+          e.nextDecisionSec = 1.6 + ((e.x * 11.3 + e.y * 5.7) % 2.4);
+        }
+      } else if (isNight && e.state === 'idle' && e.stateTimer >= e.nextDecisionSec) {
+        const ang = ((e.homeX * 7.1 + e.homeY * 4.3 + e.stateTimer * 2.1) % 1) * Math.PI * 2;
+        const speed = 1.15;
+        e.vx = Math.cos(ang) * speed;
+        e.vy = Math.sin(ang) * speed;
+        e.dir3D = velocityToDir8(e.vx, e.vy);
+        e.state = 'walk';
+        e.stateTimer = 0;
       }
     } else if (e.kind === 'chicken') {
       const spookR = playerStealth ? 1.2 : 2.3;
@@ -268,6 +310,7 @@ export function updateAmbientFauna(
         e.dir3D = velocityToDir8(e.vx, e.vy);
         e.state = 'flee';
         e.stateTimer = 0;
+        spookEvents.push({ entity: e, kind: 'chicken' });
       } else if (e.state === 'flee') {
         const nx = e.x + e.vx * dt;
         const ny = e.y + e.vy * dt;
@@ -283,25 +326,32 @@ export function updateAmbientFauna(
           e.nextDecisionSec = 2.2;
         }
       } else if (e.state === 'walk') {
-        const nx = e.x + e.vx * dt;
-        const ny = e.y + e.vy * dt;
-        const withinHome = Math.hypot(nx - e.homeX, ny - e.homeY) <= 2.4;
-        if (withinHome && (!map || isTileWalkable(map, Math.floor(nx), Math.floor(ny)))) {
-          e.x = nx;
-          e.y = ny;
-        } else {
-          e.state = 'idle';
-          e.stateTimer = 0;
-        }
-        if (e.stateTimer >= 1.5) {
+        if (isNight || isStormy) {
           e.vx = 0;
           e.vy = 0;
           e.state = 'idle';
           e.stateTimer = 0;
-          e.nextDecisionSec = 2.0 + ((e.x * 13.7 + e.y * 7.1) % 3.0);
+        } else {
+          const nx = e.x + e.vx * dt;
+          const ny = e.y + e.vy * dt;
+          const withinHome = Math.hypot(nx - e.homeX, ny - e.homeY) <= 2.4;
+          if (withinHome && (!map || isTileWalkable(map, Math.floor(nx), Math.floor(ny)))) {
+            e.x = nx;
+            e.y = ny;
+          } else {
+            e.state = 'idle';
+            e.stateTimer = 0;
+          }
+          if (e.stateTimer >= 1.5) {
+            e.vx = 0;
+            e.vy = 0;
+            e.state = 'idle';
+            e.stateTimer = 0;
+            e.nextDecisionSec = 2.0 + ((e.x * 13.7 + e.y * 7.1) % 3.0);
+          }
         }
-      } else if (e.state === 'idle' && e.stateTimer >= e.nextDecisionSec) {
-        // Gentle strut around home yard
+      } else if (!isNight && !isStormy && e.state === 'idle' && e.stateTimer >= e.nextDecisionSec) {
+        // Gentle strut around home yard (daytime & calm weather only)
         const ang = ((e.homeX * 5.3 + e.homeY * 3.1 + e.stateTimer * 1.7) % 1) * Math.PI * 2;
         const speed = 0.78;
         e.vx = Math.cos(ang) * speed;
@@ -311,8 +361,8 @@ export function updateAmbientFauna(
         e.stateTimer = 0;
       }
     } else if (e.kind === 'deer') {
-      const alertR = playerStealth ? 3.8 : 6.4;
-      const fleeR = playerStealth ? 2.4 : 4.2;
+      const alertR = (playerStealth ? 3.8 : 6.4) * (isStormy ? 1.25 : 1.0);
+      const fleeR = (playerStealth ? 2.4 : 4.2) * (isStormy ? 1.35 : 1.0);
       if (e.state !== 'flee' && dist <= fleeR) {
         const len = Math.max(0.001, dist);
         const speed = 4.3;
@@ -321,6 +371,7 @@ export function updateAmbientFauna(
         e.dir3D = velocityToDir8(e.vx, e.vy);
         e.state = 'flee';
         e.stateTimer = 0;
+        spookEvents.push({ entity: e, kind: 'deer' });
       } else if (e.state === 'idle' && dist <= alertR) {
         e.state = 'alert';
         e.stateTimer = 0;
@@ -344,4 +395,6 @@ export function updateAmbientFauna(
       e.z = map.tiles[ty]?.[tx]?.z ?? e.z;
     }
   }
+
+  return spookEvents;
 }
