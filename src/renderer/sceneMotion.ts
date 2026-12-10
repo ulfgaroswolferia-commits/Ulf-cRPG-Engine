@@ -948,3 +948,85 @@ export function computeIdleSecondarySway(
     rotation: shiftWave * 0.007
   };
 }
+
+export type FloatingCombatPopupTier = 'major' | 'normal' | 'subtle';
+
+export interface FloatingCombatPopupStyle {
+  tier: FloatingCombatPopupTier;
+  fontSize: number;
+  strokeWidth: number;
+  isCritical: boolean;
+}
+
+/**
+ * Classifies a floating combat popup into 3 clear typographic tiers:
+ * - major (17px): Crits, Executions, Guard Breaks
+ * - normal (13px): Standard damage / healing numbers
+ * - subtle (12px): Dodges, Parries, Misses, Status applications
+ */
+export function classifyFloatingCombatPopup(text: string): FloatingCombatPopupStyle {
+  if (/KRYT|EGZEKUC|DOBICIE|PRZEŁAMAN|ROZBITA\s+GARDA|💥|💀/i.test(text)) {
+    return { tier: 'major', fontSize: 17, strokeWidth: 4.6, isCritical: true };
+  }
+  if (/UNIK|PUDŁO|PAROW|BLOK|RIPOST|KRWAW|TRUC|OGŁUSZ|PODPAL|OKALECZ|GARDA|🛡️|🩸|☠️|🔥|💫/i.test(text)) {
+    return { tier: 'subtle', fontSize: 12, strokeWidth: 3.2, isCritical: false };
+  }
+  return { tier: 'normal', fontSize: 13, strokeWidth: 3.8, isCritical: false };
+}
+
+/**
+ * Deterministic vertical + alternating horizontal stagger for simultaneous floating combat popups
+ * spawned on the same tile/actor so damage, status, and guard-break text never overlap.
+ */
+export function computeFloatingPopupStagger(slotIndex: number): { offsetX: number; offsetY: number } {
+  if (slotIndex <= 0) return { offsetX: 0, offsetY: 0 };
+  const sign = slotIndex % 2 === 1 ? 1 : -1;
+  return {
+    offsetX: sign * (15 + Math.min(2, Math.floor(slotIndex / 2)) * 4),
+    offsetY: -slotIndex * 19
+  };
+}
+
+/**
+ * Advances the trailing "ghost HP" damage chunk bar smoothly toward the actor's current HP ratio.
+ */
+export function advanceGhostHpRatio(
+  currentGhostRatio: number,
+  targetHpRatio: number,
+  dtSec: number,
+  reducedMotion: boolean
+): number {
+  const clampedTarget = clamp01(targetHpRatio);
+  const clampedGhost = clamp01(currentGhostRatio);
+  if (reducedMotion || clampedGhost <= clampedTarget) {
+    return clampedTarget;
+  }
+  const drainSpeed = 0.55;
+  return Math.max(clampedTarget, clampedGhost - Math.max(0, dtSec) * drainSpeed);
+}
+
+/**
+ * Builds a compact, deduplicated overhead status & Guard icon strip (max 4 icons) above an actor's HP bar.
+ */
+export function formatActorCombatStatusStrip(params: {
+  defending?: boolean;
+  dazedHeadTurns?: number;
+  crippledLegsTurns?: number;
+  extraIcons?: readonly string[];
+}): string {
+  const icons: string[] = [];
+  const push = (icon: string): void => {
+    if (icon && !icons.includes(icon) && icons.length < 4) {
+      icons.push(icon);
+    }
+  };
+  if (params.defending) push('🛡️');
+  if ((params.dazedHeadTurns ?? 0) > 0) push('💫');
+  if ((params.crippledLegsTurns ?? 0) > 0) push('🦿');
+  if (params.extraIcons) {
+    for (const ic of params.extraIcons) {
+      push(ic);
+    }
+  }
+  return icons.join(' ');
+}

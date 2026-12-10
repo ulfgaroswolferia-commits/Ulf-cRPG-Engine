@@ -124,13 +124,16 @@ import {
   updateAtmosphericFilterUniforms
 } from './deferredPipeline';
 import {
+  advanceGhostHpRatio,
   classifyCombatImpact,
+  classifyFloatingCombatPopup,
   computeActorLocomotionPose,
   computeArcanePulseScale,
   computeAttackLungeTransform,
   computeDeathCollapsePose,
   computeDodgeGhostOffset,
   computeFearTrembleOffset,
+  computeFloatingPopupStagger,
   computeFloatingTextMotion,
   computeHitRecoilTransform,
   computeHoverFloatTransform,
@@ -143,6 +146,7 @@ import {
   computeWindSwaySkew,
   DEATH_COLLAPSE_DURATION_SEC,
   DODGE_ANIM_DURATION_SEC,
+  formatActorCombatStatusStrip,
   isNpcNameCoveredBySpeechMarker,
   resolveActorMotionArchetype,
   resolveNonOverlappingLabelPosition,
@@ -1350,6 +1354,9 @@ export class IsoSceneView {
   private cachedIsOutdoor = true;
   public timeOfDay: AmbientTimeOfDay = 'dzien';
   public getTelegraphedIntent?: (actorId: string) => string | null;
+  public getActorStatusIcons?: (actorId: string) => string[];
+  private readonly actorGhostHpRatios = new Map<string, number>();
+  private lastHpBarElapsedSec = 0;
   public getActorStatuses?: (actorId: string) => readonly string[];
   public onWeatherFlash?: (kind: 'thunder' | 'spark') => void;
   public onCrowSpooked?: () => void;
@@ -1471,6 +1478,12 @@ export class IsoSceneView {
         this.spawnGroundDecal(evt.target.x, evt.target.y, evt.target.z, decalKind, targetDead ? 1.18 : 0.85);
         this.hitFlashTimers.set(evt.target.id, { life: 0, maxLife: 0.14, color: 0xffe08a });
         this.spawnShockwaveRing(evt.target.x, evt.target.y, evt.target.z, targetDead ? 38 : 34, 0xd97706);
+        if (!this.reducedMotion) {
+          this.spawnShockwaveRing(evt.target.x, evt.target.y, evt.target.z, targetDead ? 24 : 20, 0xfef08a);
+          if (!this.isMobilePerfProfile) {
+            this.spawnParrySparks(evt.target.x, evt.target.y, evt.target.z + 0.85);
+          }
+        }
         emitAttackStrike(0xf5c451, 1.45, false);
         return;
       }
@@ -8276,6 +8289,11 @@ export class IsoSceneView {
             const barX = Math.round(groundScrX - barW * 0.5);
             const barY = Math.round(groundScrY - 72);
             const hpRatio = Math.max(0, Math.min(1, actor.combat.hp / Math.max(1, actor.combat.maxHp)));
+            const ghostDt = Math.min(0.1, Math.max(0.008, this.elapsedSeconds - this.lastHpBarElapsedSec));
+            const prevGhost = this.actorGhostHpRatios.get(actor.id) ?? hpRatio;
+            const nextGhost = advanceGhostHpRatio(prevGhost, hpRatio, ghostDt, this.reducedMotion);
+            this.actorGhostHpRatios.set(actor.id, nextGhost);
+
             const barFillCol =
               actor.id === this.game.player.id
                 ? 0x38ef7d
@@ -8287,12 +8305,43 @@ export class IsoSceneView {
 
             batchedHpBarsGfx
               .roundRect(barX - 1, barY - 1, barW + 2, barH + 2, 3)
-              .fill({ color: 0x06080c, alpha: 0.88 })
+              .fill({ color: 0x06080c, alpha: 0.88 });
+            if (nextGhost > hpRatio + 0.005) {
+              batchedHpBarsGfx
+                .roundRect(barX, barY, Math.max(2, barW * nextGhost), barH, 2)
+                .fill({ color: 0xfef3c7, alpha: 0.9 });
+            }
+            batchedHpBarsGfx
               .roundRect(barX, barY, Math.max(2, barW * hpRatio), barH, 2)
               .fill({ color: barFillCol, alpha: 0.95 });
             hasBatchedHpBars = true;
 
-            // Overhead ⚠️ warning badge when this hostile enemy has a telegraphed attack pending
+            let overheadCursorY = barY - 4;
+
+            // Compact overhead Guard & Status icons strip (🛡️ / 💫 / 🦿 / 🩸 / ☠️ / 🔥)
+            if (this.game.combatState.active) {
+              const statusStrip = formatActorCombatStatusStrip({
+                defending: actor.combat.defending,
+                dazedHeadTurns: actor.combat.dazedHeadTurns,
+                crippledLegsTurns: actor.combat.crippledLegsTurns,
+                extraIcons: this.getActorStatusIcons?.(actor.id)
+              });
+              if (statusStrip) {
+                const statusLabel = this.displayPool.text(statusStrip, 'combat_status_strip', () => ({
+                  fontFamily: 'Inter, system-ui, sans-serif',
+                  fontSize: 11,
+                  fontWeight: '700',
+                  fill: '#f8fafc',
+                  stroke: { color: '#05070b', width: 2.5 }
+                }));
+                statusLabel.anchor.set(0.5, 1);
+                statusLabel.position.set(actorScrX, overheadCursorY);
+                this.debugOverlayContainer.addChild(statusLabel);
+                overheadCursorY -= 15;
+              }
+            }
+
+            // Overhead ⚠️ warning pill when this hostile enemy has a telegraphed attack pending
             if (this.game.combatState.active && !isPlayer && actor.combat.isHostile) {
               const intent = this.getTelegraphedIntent?.(actor.id) ?? null;
               if (intent) {
@@ -8305,15 +8354,41 @@ export class IsoSceneView {
                 const bob = this.reducedMotion ? 0 : Math.sin(this.elapsedSeconds * 7) * 2.5;
                 const warnLabel = this.displayPool.text(labelText, 'telegraph_warn', () => ({
                   fontFamily: 'Inter, system-ui, sans-serif',
-                  fontSize: 10,
+                  fontSize: 10.5,
                   fontWeight: '800',
                   fill: '#fef08a',
-                  stroke: { color: '#7f1d1d', width: 3 }
+                  stroke: { color: '#450a0a', width: 2.5 }
                 }));
-                warnLabel.anchor.set(0.5, 1);
-                warnLabel.position.set(actorScrX, barY - 6 + bob);
+                const pillW = Math.max(92, warnLabel.width + 14);
+                const pillH = 18;
+                const pillY = Math.round(overheadCursorY - pillH - 2 + bob);
+                batchedHpBarsGfx
+                  .roundRect(Math.round(actorScrX - pillW * 0.5), pillY, pillW, pillH, 9)
+                  .fill({ color: 0x1a090c, alpha: 0.92 })
+                  .stroke({ color: 0xef4444, width: 1.4, alpha: 0.95 });
+                warnLabel.anchor.set(0.5, 0.5);
+                warnLabel.position.set(actorScrX, pillY + pillH * 0.5);
                 this.debugOverlayContainer.addChild(warnLabel);
+                overheadCursorY = pillY - 3;
               }
+            }
+
+            // Active-turn enemy chevron indicator (▼) so player immediately tracks who is acting
+            if (
+              this.game.combatState.active &&
+              !isPlayer &&
+              actor.combat.isHostile &&
+              this.game.combatState.activeTurnActorId === actor.id
+            ) {
+              const chevBob = this.reducedMotion ? 0 : Math.sin(this.elapsedSeconds * 8) * 2.5;
+              const cy = Math.round(overheadCursorY - 2 + chevBob);
+              batchedHpBarsGfx
+                .moveTo(actorScrX - 6, cy - 8)
+                .lineTo(actorScrX + 6, cy - 8)
+                .lineTo(actorScrX, cy)
+                .closePath()
+                .fill({ color: 0xf5c451, alpha: 0.96 })
+                .stroke({ color: 0x1c1408, width: 1.4, alpha: 0.95 });
             }
           }
 
@@ -8562,31 +8637,41 @@ export class IsoSceneView {
     if (hasBatchedHpBars) {
       this.debugOverlayContainer.addChild(batchedHpBarsGfx);
     }
+    this.lastHpBarElapsedSec = this.elapsedSeconds;
 
-    // Render Floating Combat Popups (Criticals, Damage, Misses, Statuses) with pop-in scale punch
+    // Render Floating Combat Popups (3-tier typography + deterministic anti-overlap stagger)
+    const popupTileSlots = new Map<string, number>();
     for (const ft of this.game.combatState.floatingTexts) {
       const rotFt = toRotatedContinuous(ft.x, ft.y, mapW, mapH, this.rotation);
       const scrFt = gridToScreen(rotFt.rx, rotFt.ry, ft.z);
-      const isCritText = /KRYT|!|💥/i.test(ft.text);
+      const tileSlotKey = `${Math.round(ft.x)},${Math.round(ft.y)}`;
+      const slotIdx = popupTileSlots.get(tileSlotKey) ?? 0;
+      popupTileSlots.set(tileSlotKey, slotIdx + 1);
+
+      const popupStyle = classifyFloatingCombatPopup(ft.text);
+      const stagger = computeFloatingPopupStagger(slotIdx);
       const motion = computeFloatingTextMotion(
         ft.elapsed,
         ft.duration,
-        isCritText,
+        popupStyle.isCritical,
         this.reducedMotion
       );
       const popText = this.displayPool.text(
         ft.text,
-        `pop_${ft.colorHex.toString(16)}`,
+        `pop_${popupStyle.tier}_${ft.colorHex.toString(16)}`,
         () => ({
           fontFamily: 'Inter, sans-serif',
-          fontSize: 13,
-          fontWeight: '800',
+          fontSize: popupStyle.fontSize,
+          fontWeight: popupStyle.tier === 'subtle' ? '700' : '800',
           fill: ft.colorHex,
-          stroke: { color: 0x05070b, width: 3.8 }
+          stroke: { color: 0x05070b, width: popupStyle.strokeWidth }
         })
       );
       popText.anchor.set(0.5, 1);
-      popText.position.set(scrFt.x, scrFt.y - 68 + motion.offsetY);
+      popText.position.set(
+        scrFt.x + stagger.offsetX,
+        scrFt.y - 68 + stagger.offsetY + motion.offsetY
+      );
       popText.scale.set(motion.scale, motion.scale);
       popText.alpha = motion.alpha;
       this.debugOverlayContainer.addChild(popText);
