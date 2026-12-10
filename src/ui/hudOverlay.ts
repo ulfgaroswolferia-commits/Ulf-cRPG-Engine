@@ -2561,18 +2561,25 @@ export class HudOverlay {
       ${inventoryDrawerHtml}
       ${this.buildCharacterDrawerHtml(charTex.portraitDataUrl, attrs)}
       ${this.buildCombatTopBannerHtml()}
-      ${(() => {
-        const preview = this.scene.getPendingTouchCombatPreview();
-        if (!preview) return '';
-        return `
-          <div class="mobile-combat-confirm-pill ${preview.isHostile ? 'is-hostile' : ''}" role="region" aria-label="Potwierdź akcję w walce">
-            <button type="button" class="mobile-confirm-exec-btn" data-action="confirm-touch-combat">✓ ${escapeHtml(preview.label)}</button>
-            <button type="button" class="mobile-confirm-cancel-btn" data-action="cancel-touch-combat" aria-label="Anuluj cel">✕</button>
-          </div>
-        `;
-      })()}
 
       <div class="bottom-hud ${this.game.combatState.active ? 'combat-mode-active' : ''}">
+        ${(() => {
+          const preview = this.scene.getPendingTouchCombatPreview();
+          if (!preview) return '';
+          const detailHtml = preview.detail
+            ? `<span class="mobile-confirm-detail">${escapeHtml(preview.detail)}</span>`
+            : '';
+          const unaffordableClass = preview.canAfford === false ? 'is-unaffordable' : '';
+          return `
+            <div class="mobile-combat-confirm-pill ${preview.isHostile ? 'is-hostile' : ''} ${unaffordableClass}" role="region" aria-label="Potwierdź akcję w walce">
+              <button type="button" class="mobile-confirm-exec-btn" data-action="confirm-touch-combat">
+                <span class="mobile-confirm-main">✓ ${escapeHtml(preview.label)}</span>
+                ${detailHtml}
+              </button>
+              <button type="button" class="mobile-confirm-cancel-btn" data-action="cancel-touch-combat" aria-label="Anuluj cel">✕</button>
+            </div>
+          `;
+        })()}
         ${(() => {
           const heroMeta = this.options.getHeroMeta?.() ?? null;
           const hpCur = player.combat?.hp ?? 0;

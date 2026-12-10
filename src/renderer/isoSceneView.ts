@@ -1102,7 +1102,10 @@ export class IsoSceneView {
     clientX: number;
     clientY: number;
     label: string;
+    detail?: string;
+    enemyId?: string;
     isHostile: boolean;
+    canAfford?: boolean;
   } | null = null;
   private touchCombatExecutor: ((clientX: number, clientY: number) => void) | null = null;
   private touchTapRipples: Array<{
@@ -1141,11 +1144,13 @@ export class IsoSceneView {
     x: number;
     y: number;
     label: string;
+    detail?: string;
     isHostile: boolean;
+    canAfford?: boolean;
   } | null {
     if (!this.pendingTouchCombatPreview || !this.game.combatState.active) return null;
-    const { x, y, label, isHostile } = this.pendingTouchCombatPreview;
-    return { x, y, label, isHostile };
+    const { x, y, label, detail, isHostile, canAfford } = this.pendingTouchCombatPreview;
+    return { x, y, label, detail, isHostile, canAfford };
   }
 
   public confirmPendingTouchCombatPreview(): void {
@@ -1153,6 +1158,7 @@ export class IsoSceneView {
     const { x, y, clientX, clientY, isHostile } = this.pendingTouchCombatPreview;
     const z = this.game.map.tiles[y]?.[x]?.z ?? 0;
     this.pendingTouchCombatPreview = null;
+    this.onCombatEnemyHoverChange?.(null);
     this.spawnTouchTapRipple(x, y, z, isHostile ? 0xef4444 : 0xf5c451);
     this.touchCombatExecutor?.(clientX, clientY);
     this.onUiStateChange?.();
@@ -1162,6 +1168,7 @@ export class IsoSceneView {
     if (!this.pendingTouchCombatPreview) return;
     this.pendingTouchCombatPreview = null;
     this.hoveredWorldTile = null;
+    this.onCombatEnemyHoverChange?.(null);
     this.onUiStateChange?.();
   }
 
@@ -3479,10 +3486,45 @@ export class IsoSceneView {
     canvas.style.touchAction = 'none';
 
     const TOUCH_DRAG_THRESHOLD_PX = 12;
+    const TOUCH_LONG_PRESS_MS = 450;
+    const TOUCH_DOUBLE_TAP_MS = 380;
+    const TOUCH_DOUBLE_TAP_RADIUS_PX = 56;
     const activeTouchPointers = new Map<number, { x: number; y: number }>();
-    let touchTapCandidate: { pointerId: number; startX: number; startY: number; lastX: number; lastY: number; dragged: boolean } | null = null;
+    let touchTapCandidate: {
+      pointerId: number;
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastY: number;
+      dragged: boolean;
+      longPressed: boolean;
+    } | null = null;
+    let touchLongPressTimer: number | null = null;
+    let touchInspectClearTimer: number | null = null;
+    let lastTouchTapMs = 0;
+    let lastTouchTapX = 0;
+    let lastTouchTapY = 0;
     let pinchLastDist: number | null = null;
     let pinchLastMid: { x: number; y: number } | null = null;
+
+    const clearTouchLongPressTimer = (): void => {
+      if (touchLongPressTimer !== null) {
+        window.clearTimeout(touchLongPressTimer);
+        touchLongPressTimer = null;
+      }
+    };
+
+    const clearTouchInspectPill = (): void => {
+      if (touchInspectClearTimer !== null) {
+        window.clearTimeout(touchInspectClearTimer);
+        touchInspectClearTimer = null;
+      }
+    };
+
+    signal.addEventListener('abort', () => {
+      clearTouchLongPressTimer();
+      clearTouchInspectPill();
+    });
 
     const findTouchTargetNearScreenPoint = (
       clientX: number,
@@ -3508,8 +3550,8 @@ export class IsoSceneView {
         };
       };
 
-      const npcHitRadiusX = Math.max(34, 38 * this.zoom);
-      const npcHitRadiusY = Math.max(46, 52 * this.zoom);
+      const npcHitRadiusX = Math.max(46, 48 * this.zoom);
+      const npcHitRadiusY = Math.max(58, 62 * this.zoom);
       let bestHostile: { id: string; score: number } | null = null;
       let bestNpc: { id: string; score: number } | null = null;
       let bestCorpse: { id: string; score: number } | null = null;
@@ -3519,7 +3561,7 @@ export class IsoSceneView {
         const pt = toCanvasPoint(npc.x, npc.y, npc.z);
         const centerY = isAlive ? pt.y - 26 * this.zoom : pt.y - 10 * this.zoom;
         const dx = (tapX - pt.x) / npcHitRadiusX;
-        const dy = (tapY - centerY) / (isAlive ? npcHitRadiusY : 32);
+        const dy = (tapY - centerY) / (isAlive ? npcHitRadiusY : Math.max(42, 44 * this.zoom));
         const distSq = dx * dx + dy * dy;
         if (distSq > 1) continue;
 
@@ -3543,8 +3585,8 @@ export class IsoSceneView {
         };
       }
 
-      const propHitRadiusX = Math.max(32, 36 * this.zoom);
-      const propHitRadiusY = Math.max(32, 36 * this.zoom);
+      const propHitRadiusX = Math.max(44, 46 * this.zoom);
+      const propHitRadiusY = Math.max(44, 46 * this.zoom);
       let bestProp: { id: string; score: number } | null = null;
       for (const prop of this.game.map.props) {
         if (!prop.interactive) continue;
@@ -3678,18 +3720,117 @@ export class IsoSceneView {
       if (e.pointerType === 'touch') {
         activeTouchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (activeTouchPointers.size === 1) {
+          clearTouchLongPressTimer();
+          clearTouchInspectPill();
+          const startX = e.clientX;
+          const startY = e.clientY;
           touchTapCandidate = {
             pointerId: e.pointerId,
-            startX: e.clientX,
-            startY: e.clientY,
-            lastX: e.clientX,
-            lastY: e.clientY,
-            dragged: false
+            startX,
+            startY,
+            lastX: startX,
+            lastY: startY,
+            dragged: false,
+            longPressed: false
           };
           pinchLastDist = null;
           pinchLastMid = null;
+          touchLongPressTimer = window.setTimeout(() => {
+            touchLongPressTimer = null;
+            if (
+              !touchTapCandidate ||
+              touchTapCandidate.pointerId !== e.pointerId ||
+              touchTapCandidate.dragged ||
+              activeTouchPointers.size !== 1 ||
+              document.querySelector(BLOCKING_MODAL_SELECTOR)
+            ) {
+              return;
+            }
+            touchTapCandidate.longPressed = true;
+            this.updateHoveredTileFromPointer(startX, startY);
+            const hit = findTouchTargetNearScreenPoint(startX, startY);
+            const hostileNpc = hit.hostileNpcId
+              ? this.game.npcs.find((n) => n.id === hit.hostileNpcId)
+              : undefined;
+            const anyNpc = hit.npcId
+              ? this.game.npcs.find((n) => n.id === hit.npcId)
+              : undefined;
+            const corpseNpc = hit.corpseId
+              ? this.game.npcs.find((n) => n.id === hit.corpseId)
+              : undefined;
+            const prop = hit.propId
+              ? this.game.map.props.find((p) => p.id === hit.propId)
+              : undefined;
+
+            if (hostileNpc) {
+              const hpText = hostileNpc.combat
+                ? `${hostileNpc.combat.hp}/${hostileNpc.combat.maxHp} PŻ`
+                : 'Wróg';
+              if (this.game.combatState.active) {
+                this.onCombatEnemyHoverChange?.(hostileNpc.id);
+                const preview = this.getCombatEnemyHoverPreview?.(hostileNpc.id);
+                this.onHoverActionChange?.({
+                  name: `${hostileNpc.recipe.name} (${hpText})`,
+                  action: preview?.badgeText || 'Wróg w walce',
+                  clientX: startX,
+                  clientY: startY
+                });
+              } else {
+                this.onHoverActionChange?.({
+                  name: `${hostileNpc.recipe.name} (${hpText})`,
+                  action: 'Wróg · Tapnij, aby zaatakować',
+                  clientX: startX,
+                  clientY: startY
+                });
+              }
+              this.spawnTouchTapRipple(hostileNpc.tileX, hostileNpc.tileY, hostileNpc.z, 0x38bdf8);
+            } else if (anyNpc) {
+              this.onHoverActionChange?.({
+                name: anyNpc.recipe.name,
+                action: 'Porozmawiaj',
+                clientX: startX,
+                clientY: startY
+              });
+              this.spawnTouchTapRipple(anyNpc.tileX, anyNpc.tileY, anyNpc.z, 0x38bdf8);
+            } else if (corpseNpc) {
+              this.onHoverActionChange?.({
+                name: corpseNpc.recipe.name,
+                action: 'Przeszukaj zwłoki',
+                clientX: startX,
+                clientY: startY
+              });
+              this.spawnTouchTapRipple(corpseNpc.tileX, corpseNpc.tileY, corpseNpc.z, 0x38bdf8);
+            } else if (prop) {
+              this.onHoverActionChange?.({
+                name: prop.name || prop.kind || 'Obiekt',
+                action: 'Zbadaj / Użyj',
+                clientX: startX,
+                clientY: startY
+              });
+              this.spawnTouchTapRipple(prop.x, prop.y, prop.z, 0x38bdf8);
+            } else if (this.hoveredWorldTile) {
+              this.onHoverActionChange?.({
+                name: `Pole (${this.hoveredWorldTile.x}, ${this.hoveredWorldTile.y})`,
+                action: 'Teren · 2× tapnij, aby biec',
+                clientX: startX,
+                clientY: startY
+              });
+              this.spawnTouchTapRipple(
+                this.hoveredWorldTile.x,
+                this.hoveredWorldTile.y,
+                this.hoveredWorldTile.z,
+                0x38bdf8
+              );
+            }
+
+            touchInspectClearTimer = window.setTimeout(() => {
+              touchInspectClearTimer = null;
+              this.onHoverActionChange?.(null);
+            }, 2800);
+          }, TOUCH_LONG_PRESS_MS);
         } else if (activeTouchPointers.size === 2) {
-          // 2-finger pinch-to-zoom & pan cancels any pending 1-finger tap
+          // 2-finger pinch-to-zoom & pan cancels any pending 1-finger tap or long-press
+          clearTouchLongPressTimer();
           touchTapCandidate = null;
           const pts = Array.from(activeTouchPointers.values());
           pinchLastDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -3784,6 +3925,7 @@ export class IsoSceneView {
             e.clientY - touchTapCandidate.startY
           );
           if (!touchTapCandidate.dragged && totalMoved >= TOUCH_DRAG_THRESHOLD_PX) {
+            clearTouchLongPressTimer();
             touchTapCandidate.dragged = true;
             this.isManualCameraPanning = true;
           }
@@ -3857,11 +3999,17 @@ export class IsoSceneView {
         pinchLastMid = null;
       }
       if (touchTapCandidate && touchTapCandidate.pointerId === e.pointerId) {
-        const shouldTap = !isCancel && !touchTapCandidate.dragged && !document.querySelector(BLOCKING_MODAL_SELECTOR);
+        clearTouchLongPressTimer();
+        const shouldTap =
+          !isCancel &&
+          !touchTapCandidate.dragged &&
+          !touchTapCandidate.longPressed &&
+          !document.querySelector(BLOCKING_MODAL_SELECTOR);
         const tapX = e.clientX;
         const tapY = e.clientY;
         touchTapCandidate = null;
         if (shouldTap) {
+          this.onHoverActionChange?.(null);
           if (this.game.combatState.active && this.activeTool === 'interact') {
             this.updateHoveredTileFromPointer(tapX, tapY);
             const fallback = findTouchTargetNearScreenPoint(tapX, tapY);
@@ -3880,19 +4028,62 @@ export class IsoSceneView {
                 this.pendingTouchCombatPreview.y === previewY;
               if (sameAsPending) {
                 this.pendingTouchCombatPreview = null;
+                this.onCombatEnemyHoverChange?.(null);
                 this.spawnTouchTapRipple(previewX, previewY, previewZ, matchedHostile ? 0xef4444 : 0xf5c451);
                 executePrimaryInteractAt(tapX, tapY, true);
               } else {
-                const label = matchedHostile
+                let label = matchedHostile
                   ? `Atakuj: ${matchedHostile.recipe.name}`
                   : `Idź (${previewX}, ${previewY})`;
+                let detail: string | undefined;
+                let canAfford = true;
+
+                if (matchedHostile) {
+                  this.onCombatEnemyHoverChange?.(matchedHostile.id);
+                  const enemyPreview = this.getCombatEnemyHoverPreview?.(matchedHostile.id);
+                  if (enemyPreview) {
+                    detail = enemyPreview.badgeText;
+                    canAfford = enemyPreview.canAfford || enemyPreview.canApproachAndAttack;
+                  }
+                } else {
+                  this.onCombatEnemyHoverChange?.(null);
+                  const path = findPathAStar3D(
+                    {
+                      width: this.game.map.width,
+                      height: this.game.map.height,
+                      isWalkable: (tx, ty) => this.game.isTileWalkable(tx, ty, this.game.player.id),
+                      getElevation: (tx, ty) => this.game.map.tiles[ty][tx].z
+                    },
+                    { x: this.game.player.tileX, y: this.game.player.tileY },
+                    { x: previewX, y: previewY }
+                  ).slice(1);
+                  const apPerStep =
+                    this.game.player.combat && this.game.player.combat.crippledLegsTurns > 0 ? 2 : 1;
+                  const moveApCost = path.length * apPerStep;
+                  const movePreview =
+                    path.length > 0
+                      ? this.getCombatMoveTilePreview?.(previewX, previewY, moveApCost) ?? null
+                      : null;
+                  if (movePreview) {
+                    detail = movePreview.summaryLabel || `${movePreview.apCost} AP`;
+                    canAfford = movePreview.canAffordMove;
+                  } else if (moveApCost > 0) {
+                    const availAp = this.game.player.combat?.ap ?? 0;
+                    detail = `${moveApCost} AP`;
+                    canAfford = moveApCost <= availAp;
+                  }
+                }
+
                 this.pendingTouchCombatPreview = {
                   x: previewX,
                   y: previewY,
                   clientX: tapX,
                   clientY: tapY,
                   label,
-                  isHostile: Boolean(matchedHostile)
+                  detail,
+                  enemyId: matchedHostile?.id,
+                  isHostile: Boolean(matchedHostile),
+                  canAfford
                 };
                 this.spawnTouchTapRipple(previewX, previewY, previewZ, 0x38bdf8);
                 this.onUiStateChange?.();
@@ -3900,13 +4091,20 @@ export class IsoSceneView {
             }
           } else {
             this.pendingTouchCombatPreview = null;
-            executePrimaryInteractAt(tapX, tapY, true);
+            const now = performance.now();
+            const isDoubleTap =
+              now - lastTouchTapMs <= TOUCH_DOUBLE_TAP_MS &&
+              Math.hypot(tapX - lastTouchTapX, tapY - lastTouchTapY) <= TOUCH_DOUBLE_TAP_RADIUS_PX;
+            lastTouchTapMs = isDoubleTap ? 0 : now;
+            lastTouchTapX = tapX;
+            lastTouchTapY = tapY;
+            executePrimaryInteractAt(tapX, tapY, true, isDoubleTap);
             if (this.hoveredWorldTile) {
               this.spawnTouchTapRipple(
                 this.hoveredWorldTile.x,
                 this.hoveredWorldTile.y,
                 this.hoveredWorldTile.z,
-                0xf5c451
+                isDoubleTap ? 0x38bdf8 : 0xf5c451
               );
             }
           }
