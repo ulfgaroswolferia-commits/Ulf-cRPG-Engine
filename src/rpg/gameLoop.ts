@@ -886,6 +886,9 @@ export class CrpgGameState {
     this.isStealthActive = false;
     this.isSurpriseAmbushActive = false;
     this.surpriseBonusPending = false;
+    this.pendingCombatImpacts.length = 0;
+    this.combatAnimLockTimer = 0;
+    this.isEnemyTurnFastForwardHeld = false;
   }
 
   public loadMap(mapId: MapId): void {
@@ -3316,7 +3319,11 @@ export class CrpgGameState {
     }
 
     // Wait for player's last 1:1 swing/death animation to complete before the first enemy acts
-    if (this.combatAnimLockTimer > 0.01 && this.currentEnemyTurnPhase === 'move' && this.currentEnemyAttacksThisTurn === 0) {
+    if (
+      this.combatAnimLockTimer > 0.01 &&
+      this.currentEnemyAttacksThisTurn === 0 &&
+      (this.currentEnemyTurnPhase === 'move' || this.currentEnemyTurnPhase === 'pause_before_attack')
+    ) {
       return;
     }
 
@@ -3657,6 +3664,9 @@ export class CrpgGameState {
   protected handlePlayerDefeated(): void {
     this.isSequentialEnemyTurnActive = false;
     this.pendingEnemyCombatTurnIds = [];
+    this.pendingCombatImpacts.length = 0;
+    this.combatAnimLockTimer = 0;
+    this.isEnemyTurnFastForwardHeld = false;
     this.combatState.active = false;
     this.combatState.activeTurnActorId = null;
     this.combatState.selectedTargetId = null;
@@ -4791,15 +4801,23 @@ export class CrpgGameState {
     }
     if (this.pendingCombatImpacts.length > 0) {
       const impactDt = dtSeconds * enemyAnimScale;
-      for (let i = this.pendingCombatImpacts.length - 1; i >= 0; i--) {
-        this.pendingCombatImpacts[i].delaySec -= impactDt;
-        if (this.pendingCombatImpacts[i].delaySec <= 0) {
-          const item = this.pendingCombatImpacts.splice(i, 1)[0];
-          try {
-            item.fire();
-          } catch (err) {
-            console.error('Error firing pending combat impact:', err);
-          }
+      const due: Array<{ delaySec: number; fire: () => void }> = [];
+      let writeIdx = 0;
+      for (let i = 0; i < this.pendingCombatImpacts.length; i++) {
+        const entry = this.pendingCombatImpacts[i];
+        entry.delaySec -= impactDt;
+        if (entry.delaySec <= 0) {
+          due.push(entry);
+        } else {
+          this.pendingCombatImpacts[writeIdx++] = entry;
+        }
+      }
+      this.pendingCombatImpacts.length = writeIdx;
+      for (const item of due) {
+        try {
+          item.fire();
+        } catch (err) {
+          console.error('Error firing pending combat impact:', err);
         }
       }
     }

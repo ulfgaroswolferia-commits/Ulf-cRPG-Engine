@@ -68,11 +68,11 @@ function deterministicHash(str: string, seed: number): number {
   return h / 0xffffffff;
 }
 
-function velocityToDir8(vx: number, vy: number): number {
-  // Iso grid velocity -> 8-dir index compatible with mapIsoDirection8ToBlenderDir
+export function velocityToDir8(vx: number, vy: number): number {
+  // Iso grid velocity -> Direction8 index (0=N (0,-1), 2=E (+1,0), 4=S (0,+1), 6=W (-1,0))
   const angle = Math.atan2(vy, vx); // radians, 0 = +X
   const octant = Math.round((angle / (Math.PI * 2)) * 8);
-  return ((octant % 8) + 8) % 8;
+  return (((octant + 2) % 8) + 8) % 8;
 }
 
 function isTileWalkable(map: AmbientFaunaMapLike, tx: number, ty: number): boolean {
@@ -232,6 +232,8 @@ export interface AmbientFaunaEnvironment {
   isStormy?: boolean;
 }
 
+const EMPTY_SPOOK_EVENTS: AmbientFaunaSpookEvent[] = [];
+
 export function updateAmbientFauna(
   entities: AmbientFaunaEntity[],
   dtSec: number,
@@ -244,7 +246,27 @@ export function updateAmbientFauna(
   const dt = Math.min(0.1, Math.max(0, dtSec));
   const isNight = env?.timeOfDay === 'noc';
   const isStormy = Boolean(env?.isStormy);
-  const spookEvents: AmbientFaunaSpookEvent[] = [];
+  let spookEvents: AmbientFaunaSpookEvent[] | null = null;
+  const pushSpook = (entity: AmbientFaunaEntity, kind: AmbientFaunaKind): void => {
+    if (!spookEvents) spookEvents = [];
+    spookEvents.push({ entity, kind });
+  };
+
+  const advanceFleeWithCollision = (e: AmbientFaunaEntity): void => {
+    const nx = e.x + e.vx * dt;
+    const ny = e.y + e.vy * dt;
+    if (!map || isTileWalkable(map, Math.floor(nx), Math.floor(ny))) {
+      e.x = nx;
+      e.y = ny;
+    } else if (isTileWalkable(map, Math.floor(nx), Math.floor(e.y))) {
+      e.x = nx;
+    } else if (isTileWalkable(map, Math.floor(e.x), Math.floor(ny))) {
+      e.y = ny;
+    } else {
+      // Cornered against wall/water: fade out faster instead of clipping through terrain
+      e.stateTimer += dt * 1.5;
+    }
+  };
 
   for (const e of entities) {
     if (e.state === 'gone') continue;
@@ -265,10 +287,9 @@ export function updateAmbientFauna(
         e.dir3D = velocityToDir8(e.vx, e.vy);
         e.state = 'flee';
         e.stateTimer = 0;
-        spookEvents.push({ entity: e, kind: 'rat' });
+        pushSpook(e, 'rat');
       } else if (e.state === 'flee') {
-        e.x += e.vx * dt;
-        e.y += e.vy * dt;
+        advanceFleeWithCollision(e);
         e.alpha = Math.max(0, Math.min(1, (2.4 - e.stateTimer) / 0.7));
         if (e.stateTimer >= 2.4) {
           e.state = 'gone';
@@ -310,7 +331,7 @@ export function updateAmbientFauna(
         e.dir3D = velocityToDir8(e.vx, e.vy);
         e.state = 'flee';
         e.stateTimer = 0;
-        spookEvents.push({ entity: e, kind: 'chicken' });
+        pushSpook(e, 'chicken');
       } else if (e.state === 'flee') {
         const nx = e.x + e.vx * dt;
         const ny = e.y + e.vy * dt;
@@ -371,7 +392,7 @@ export function updateAmbientFauna(
         e.dir3D = velocityToDir8(e.vx, e.vy);
         e.state = 'flee';
         e.stateTimer = 0;
-        spookEvents.push({ entity: e, kind: 'deer' });
+        pushSpook(e, 'deer');
       } else if (e.state === 'idle' && dist <= alertR) {
         e.state = 'alert';
         e.stateTimer = 0;
@@ -380,8 +401,7 @@ export function updateAmbientFauna(
         e.state = 'idle';
         e.stateTimer = 0;
       } else if (e.state === 'flee') {
-        e.x += e.vx * dt;
-        e.y += e.vy * dt;
+        advanceFleeWithCollision(e);
         e.alpha = Math.max(0, Math.min(1, (3.2 - e.stateTimer) / 0.9));
         if (e.stateTimer >= 3.2) {
           e.state = 'gone';
@@ -396,5 +416,5 @@ export function updateAmbientFauna(
     }
   }
 
-  return spookEvents;
+  return spookEvents ?? EMPTY_SPOOK_EVENTS;
 }

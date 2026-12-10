@@ -1610,6 +1610,8 @@ export class IsoSceneView {
         }
         if (!this.game.combatState.active && this.pendingTouchCombatPreview) {
           this.pendingTouchCombatPreview = null;
+          this.onCombatEnemyHoverChange?.(null);
+          this.onUiStateChange?.();
         }
         this.lastFrameDt = dt;
         const viewportW = this.app.screen?.width || window.innerWidth || 1280;
@@ -2687,6 +2689,7 @@ export class IsoSceneView {
   private readonly spriteSheet3DPreloadQueue: Array<{ cacheKey: string; clip: SpriteSheet3DClipSpec }> = [];
   private readonly spriteSheet3DInFlightPromises = new Map<string, Promise<void>>();
   private spriteSheet3DPreloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private spriteSheet3DLoadEpoch = 0;
   private lastCombatWarmupActive = false;
 
   private getMax3DSpriteSheetBudget(): number {
@@ -2752,15 +2755,22 @@ export class IsoSceneView {
 
     const timeoutMs = opts?.timeoutMs ?? 2500;
     let timedOut = false;
-    await Promise.race([
-      Promise.all(tasks),
-      new Promise<void>((resolve) => {
-        setTimeout(() => {
-          timedOut = true;
-          resolve();
-        }, timeoutMs);
-      })
-    ]);
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.all(tasks),
+        new Promise<void>((resolve) => {
+          timeoutId = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, timeoutMs);
+        })
+      ]);
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+    }
 
     return { loaded, total, timedOut };
   }
@@ -2888,8 +2898,10 @@ export class IsoSceneView {
       }
     };
 
+    const loadEpoch = this.spriteSheet3DLoadEpoch;
     const loadPromise = loadImg(clip.albedoUrl)
       .then(async (albedoImg) => {
+        if (this.isDestroyed || loadEpoch !== this.spriteSheet3DLoadEpoch) return;
         // Downscale oversized 4096x4096 sheets off-main-thread so low-end GPUs use ~25 MB instead of 64 MB per clip
         let scaleRatio = 1.0;
         let texSource: HTMLImageElement | ImageBitmap = albedoImg;
@@ -2911,6 +2923,12 @@ export class IsoSceneView {
             texSource = albedoImg;
           }
         }
+        if (this.isDestroyed || loadEpoch !== this.spriteSheet3DLoadEpoch) {
+          if (typeof ImageBitmap !== 'undefined' && texSource instanceof ImageBitmap) {
+            texSource.close();
+          }
+          return;
+        }
         const albedoBase = Texture.from(texSource);
         uploadToGpu(albedoBase);
         const albedoFrames = sliceSheet(albedoBase, scaleRatio);
@@ -2921,6 +2939,13 @@ export class IsoSceneView {
         if (clip.normalUrl && this.bufferMode === 'normal_map') {
           try {
             const normalImg = await loadImg(clip.normalUrl);
+            if (this.isDestroyed || loadEpoch !== this.spriteSheet3DLoadEpoch) {
+              for (const dir of albedoFrames) {
+                for (const t of dir) t.destroy(false);
+              }
+              albedoBase.destroy(true);
+              return;
+            }
             normalBase = Texture.from(normalImg);
             uploadToGpu(normalBase);
             normalFrames = sliceSheet(normalBase, 1.0);
@@ -2935,6 +2960,26 @@ export class IsoSceneView {
           normalFrames,
           texDownscale: scaleRatio
         });
+        // Enforce hard LRU VRAM budget
+        const maxBudget = this.getMax3DSpriteSheetBudget();
+        while (this.spriteSheet3DClipCache.size > maxBudget) {
+          const oldestKey = this.spriteSheet3DClipCache.keys().next().value;
+          if (!oldestKey || oldestKey === cacheKey) break;
+          const oldEntry = this.spriteSheet3DClipCache.get(oldestKey);
+          if (oldEntry) {
+            for (const dir of oldEntry.albedoFrames) {
+              for (const t of dir) t.destroy(false);
+            }
+            oldEntry.albedoBase.destroy(true);
+            if (oldEntry.normalFrames) {
+              for (const dir of oldEntry.normalFrames) {
+                for (const t of dir) t.destroy(false);
+              }
+            }
+            oldEntry.normalBase?.destroy(true);
+          }
+          this.spriteSheet3DClipCache.delete(oldestKey);
+        }
       })
       .catch(() => {
         // Ignore transient load failure
@@ -3347,6 +3392,7 @@ export class IsoSceneView {
    * (always retains the player hero and any actors present on the current map).
    */
   private evictOffMap3DSpriteSheets(): void {
+    this.spriteSheet3DLoadEpoch += 1;
     if (this.spriteSheet3DClipCache.size === 0) return;
     const keepUrls = new Set<string>();
     const actors = [this.game.player, ...this.game.npcs];
@@ -3469,6 +3515,8 @@ export class IsoSceneView {
     this.perchedCrows.length = 0;
     this.perchedCrowsMapKey = '';
     this.ambientFauna.length = 0;
+    this.actorGhostHpRatios.clear();
+    this.lastHpBarElapsedSec = this.elapsedSeconds;
     this.slashArcs.length = 0;
     this.projectiles.length = 0;
     this.groundDecals.length = 0;
@@ -4256,7 +4304,11 @@ export class IsoSceneView {
             }
           }
         } else if (touchTapCandidate === null && !isCancel) {
-          this.pendingTouchCombatPreview = null;
+          if (this.pendingTouchCombatPreview) {
+            this.pendingTouchCombatPreview = null;
+            this.onCombatEnemyHoverChange?.(null);
+            this.onUiStateChange?.();
+          }
         }
       }
     };
@@ -8635,46 +8687,48 @@ export class IsoSceneView {
       sortedNodes[i].render(i, sortedNodes.length, playerDepthBox);
     }
     if (hasBatchedHpBars) {
-      this.debugOverlayContainer.addChild(batchedHpBarsGfx);
+      this.debugOverlayContainer.addChildAt(batchedHpBarsGfx, 0);
     }
     this.lastHpBarElapsedSec = this.elapsedSeconds;
 
     // Render Floating Combat Popups (3-tier typography + deterministic anti-overlap stagger)
-    const popupTileSlots = new Map<string, number>();
-    for (const ft of this.game.combatState.floatingTexts) {
-      const rotFt = toRotatedContinuous(ft.x, ft.y, mapW, mapH, this.rotation);
-      const scrFt = gridToScreen(rotFt.rx, rotFt.ry, ft.z);
-      const tileSlotKey = `${Math.round(ft.x)},${Math.round(ft.y)}`;
-      const slotIdx = popupTileSlots.get(tileSlotKey) ?? 0;
-      popupTileSlots.set(tileSlotKey, slotIdx + 1);
+    if (this.game.combatState.floatingTexts.length > 0) {
+      const popupTileSlots = new Map<string, number>();
+      for (const ft of this.game.combatState.floatingTexts) {
+        const rotFt = toRotatedContinuous(ft.x, ft.y, mapW, mapH, this.rotation);
+        const scrFt = gridToScreen(rotFt.rx, rotFt.ry, ft.z);
+        const tileSlotKey = `${Math.round(ft.x)},${Math.round(ft.y)}`;
+        const slotIdx = popupTileSlots.get(tileSlotKey) ?? 0;
+        popupTileSlots.set(tileSlotKey, slotIdx + 1);
 
-      const popupStyle = classifyFloatingCombatPopup(ft.text);
-      const stagger = computeFloatingPopupStagger(slotIdx);
-      const motion = computeFloatingTextMotion(
-        ft.elapsed,
-        ft.duration,
-        popupStyle.isCritical,
-        this.reducedMotion
-      );
-      const popText = this.displayPool.text(
-        ft.text,
-        `pop_${popupStyle.tier}_${ft.colorHex.toString(16)}`,
-        () => ({
-          fontFamily: 'Inter, sans-serif',
-          fontSize: popupStyle.fontSize,
-          fontWeight: popupStyle.tier === 'subtle' ? '700' : '800',
-          fill: ft.colorHex,
-          stroke: { color: 0x05070b, width: popupStyle.strokeWidth }
-        })
-      );
-      popText.anchor.set(0.5, 1);
-      popText.position.set(
-        scrFt.x + stagger.offsetX,
-        scrFt.y - 68 + stagger.offsetY + motion.offsetY
-      );
-      popText.scale.set(motion.scale, motion.scale);
-      popText.alpha = motion.alpha;
-      this.debugOverlayContainer.addChild(popText);
+        const popupStyle = classifyFloatingCombatPopup(ft.text);
+        const stagger = computeFloatingPopupStagger(slotIdx);
+        const motion = computeFloatingTextMotion(
+          ft.elapsed,
+          ft.duration,
+          popupStyle.isCritical,
+          this.reducedMotion
+        );
+        const popText = this.displayPool.text(
+          ft.text,
+          `pop_${popupStyle.tier}_${ft.colorHex.toString(16)}`,
+          () => ({
+            fontFamily: 'Inter, sans-serif',
+            fontSize: popupStyle.fontSize,
+            fontWeight: popupStyle.tier === 'subtle' ? '700' : '800',
+            fill: ft.colorHex,
+            stroke: { color: 0x05070b, width: popupStyle.strokeWidth }
+          })
+        );
+        popText.anchor.set(0.5, 1);
+        popText.position.set(
+          scrFt.x + stagger.offsetX,
+          scrFt.y - 68 + stagger.offsetY + motion.offsetY
+        );
+        popText.scale.set(motion.scale, motion.scale);
+        popText.alpha = motion.alpha;
+        this.debugOverlayContainer.addChild(popText);
+      }
     }
 
     // 4. Render Atmospheric Ember, Spark, Leaf, Firefly, Mist, and Dust Particles in Final PBR Mode
@@ -8877,6 +8931,9 @@ export class IsoSceneView {
       const crow3DSpec = getAmbientCrow3DSpec();
       for (const f of this.ambientFauna) {
         if (f.state === 'gone' || f.alpha <= 0.02) continue;
+        const fTileX = Math.max(0, Math.min(mapW - 1, Math.floor(f.x)));
+        const fTileY = Math.max(0, Math.min(mapH - 1, Math.floor(f.y)));
+        if (this.game.fov.getVisibility(fTileX, fTileY) !== 'visible') continue;
         const spec = getAmbientFauna3DSpec(f.kind);
         if (!spec) continue;
         const role: SpriteSheet3DClipRole =
@@ -8908,9 +8965,9 @@ export class IsoSceneView {
         const dirAnchorY = spec.anchorYByDir?.[bDir] ?? spec.anchorY;
         sp.anchor.set(spec.anchorX, dirAnchorY);
         sp.position.set(scrF.x, scrF.y);
-        sp.scale.set(spec.frameScale * f.scale);
+        const invDownscale = 1 / (loaded.texDownscale || 1);
+        sp.scale.set(spec.frameScale * f.scale * invDownscale);
         sp.alpha = f.alpha;
-        sp.zIndex = scrF.y;
         this.sortedObjectLayer.addChild(sp);
       }
       for (const c of this.perchedCrows) {
