@@ -464,17 +464,85 @@ export function getTelegraphThreatTiles(
  * vs an indoor/underground dungeon/crypt, so ambient leaves, fireflies, and dawn mist
  * never appear inside mines or crypts.
  */
+const EXPLICIT_OUTDOOR_MAP_HINTS = [
+  'wir_lysa_skala',
+  'wir na łysej skale',
+  'przystan_jarnowo',
+  'przystań jarnowo',
+  'stocznia',
+  'wrakowisko',
+  'wraki floty',
+  'rafy wraków',
+  'plac_wiece',
+  'brama_wschodnia',
+  'ulfgrod',
+  'oboz_',
+  'obóz '
+];
+
+const OUTDOOR_STRUCTURE_PROPS: ReadonlySet<PropKind> = new Set<PropKind>([
+  'ancient_oak',
+  'pine_tree',
+  'dead_tree',
+  'slavic_cottage',
+  'watchtower',
+  'ranger_tent',
+  'market_stall',
+  'slavic_well',
+  'travel_signpost'
+]);
+
+export function clampCameraOffsetToMapBounds(
+  cameraOffsetX: number,
+  cameraOffsetY: number,
+  mapWidth: number,
+  mapHeight: number,
+  maxElevation: number,
+  rotation: CameraRotation,
+  zoom: number,
+  viewportW: number,
+  viewportH: number
+): { x: number; y: number } {
+  const { width: rotW, height: rotH } = getRotatedDimensions(mapWidth, mapHeight, rotation);
+  const top = gridToScreen(0, 0, maxElevation);
+  const bottom = gridToScreen(rotW, rotH, 0);
+  const left = gridToScreen(0, rotH, 0);
+  const right = gridToScreen(rotW, 0, 0);
+
+  const safeZoom = Math.max(0.25, zoom);
+  const padX = Math.max(220, viewportW * 0.22);
+  const padY = Math.max(180, viewportH * 0.22);
+
+  const minOffsetX = viewportW * 0.5 - (right.x * safeZoom + padX);
+  const maxOffsetX = viewportW * 0.5 - (left.x * safeZoom - padX);
+  const minOffsetY = viewportH * 0.5 - (bottom.y * safeZoom + padY);
+  const maxOffsetY = viewportH * 0.5 - (top.y * safeZoom - padY);
+
+  const clampedX =
+    minOffsetX <= maxOffsetX
+      ? Math.max(minOffsetX, Math.min(maxOffsetX, cameraOffsetX))
+      : (minOffsetX + maxOffsetX) * 0.5;
+  const clampedY =
+    minOffsetY <= maxOffsetY
+      ? Math.max(minOffsetY, Math.min(maxOffsetY, cameraOffsetY))
+      : (minOffsetY + maxOffsetY) * 0.5;
+
+  return { x: clampedX, y: clampedY };
+}
+
 export function isOutdoorMap(map: {
+  id?: string;
+  name?: string;
   width: number;
   height: number;
   tiles: { terrain: TileTerrainType }[][];
   props: { kind: PropKind }[];
 }): boolean {
-  if (
-    map.props.some(
-      (p) => p.kind === 'ancient_oak' || p.kind === 'pine_tree' || p.kind === 'dead_tree'
-    )
-  ) {
+  const idAndName = `${map.id ?? ''} ${map.name ?? ''}`.toLowerCase();
+  if (idAndName.trim() && EXPLICIT_OUTDOOR_MAP_HINTS.some((hint) => idAndName.includes(hint))) {
+    return true;
+  }
+  if (map.props.some((p) => OUTDOOR_STRUCTURE_PROPS.has(p.kind))) {
     return true;
   }
   let outdoorCount = 0;
@@ -489,7 +557,8 @@ export function isOutdoorMap(map: {
       if (
         tile.terrain === 'forest_grass' ||
         tile.terrain === 'dirt_path' ||
-        tile.terrain === 'forest_soil'
+        tile.terrain === 'forest_soil' ||
+        tile.terrain === 'abyss_water'
       ) {
         outdoorCount++;
       }
@@ -1763,6 +1832,20 @@ export class IsoSceneView {
             this.cameraOffsetY = targetCamY;
           }
         }
+
+        const clampedCam = clampCameraOffsetToMapBounds(
+          this.cameraOffsetX,
+          this.cameraOffsetY,
+          this.game.map.width,
+          this.game.map.height,
+          this.game.map.maxElevation,
+          this.rotation,
+          this.zoom,
+          viewportW,
+          viewportH
+        );
+        this.cameraOffsetX = clampedCam.x;
+        this.cameraOffsetY = clampedCam.y;
 
         this.updateParticles(dt);
         this.renderFrame();
@@ -6020,9 +6103,10 @@ export class IsoSceneView {
     // instead of creating flat-shaded diamond steps across the ground.
     const usePerPixelFloorLighting = this.postFilter !== null && this.bufferMode === 'final_pbr';
     const emptyLights: ReadonlyArray<ScreenSpacePointLight> = [];
-    const uniformFloorAmbientTint = usePerPixelFloorLighting
-      ? this.computeRgbTintForScreenPoint(0, 0, 0, -0.25, 0.6, 0.15, 1.0, emptyLights)
-      : 0xffffff;
+    const uniformFloorAmbientTint =
+      this.bufferMode === 'final_pbr'
+        ? this.computeRgbTintForScreenPoint(0, 0, 0, -0.25, 0.6, 0.15, 1.0, emptyLights)
+        : 0xffffff;
     const cullPad = 380;
     const minLocalX = (-this.cameraOffsetX - cullPad) / Math.max(0.25, this.zoom);
     const maxLocalX = (viewW - this.cameraOffsetX + cullPad) / Math.max(0.25, this.zoom);
@@ -6184,14 +6268,16 @@ export class IsoSceneView {
     // Detect map switches initiated outside game.update(dt) (e.g. loadCustomScene)
     if (this.game.map.id !== this.lastRenderedMapId) {
       if (this.lastRenderedMapId !== '') {
+        this.evictOffMap3DSpriteSheets();
         this.clearTransientSceneVfx();
       }
       this.lastRenderedMapId = this.game.map.id;
     }
 
-    // Cache static floor tiles/transitions/micro-foliage across frames in WebGL per-pixel PBR mode.
+    // Cache static floor tiles/transitions/micro-foliage across frames in final_pbr mode
+    // (both desktop WebGL postFilter and mobile perf profile without postFilter).
     // Geometry key is decoupled from per-step FOV/ambient tint so stepping never tears down sprites.
-    const canCacheStaticFloor = usePerPixelFloorLighting && this.bufferMode === 'final_pbr';
+    const canCacheStaticFloor = this.bufferMode === 'final_pbr';
     const fovSig = this.game.fogOfWarEnabled
       ? `${this.game.player.tileX},${this.game.player.tileY}`
       : 'nofov';

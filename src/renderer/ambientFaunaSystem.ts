@@ -17,6 +17,8 @@ export interface AmbientFaunaTileLike {
 }
 
 export interface AmbientFaunaMapLike {
+  id?: string;
+  name?: string;
   width: number;
   height: number;
   tiles: readonly (readonly AmbientFaunaTileLike[])[];
@@ -116,6 +118,15 @@ export function spawnAmbientFaunaForMap(
   mapSeed = 4242
 ): AmbientFaunaEntity[] {
   if (!map || map.width < 6 || map.height < 6) return [];
+  const mapTagLower = `${map.id ?? ''} ${map.name ?? ''}`.toLowerCase();
+  if (
+    mapTagLower.includes('wir_') ||
+    mapTagLower.includes('wir na łysej skale') ||
+    mapTagLower.includes('rdzen') ||
+    mapTagLower.includes('rdzenia')
+  ) {
+    return [];
+  }
 
   const props = map.props ?? [];
   const blocked = new Set<string>();

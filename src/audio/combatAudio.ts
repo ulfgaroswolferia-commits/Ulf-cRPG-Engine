@@ -63,6 +63,7 @@ export class CombatAudioEngine {
   private isMuted = false;
   private sampleBuffers = new Map<string, AudioBuffer>();
   private loadingStarted = false;
+  private sfxVolume = 1.0;
   private currentAmbienceMood: AmbienceMood = 'none';
   private ambienceSource: AudioBufferSourceNode | null = null;
   private ambienceGain: GainNode | null = null;
@@ -77,17 +78,33 @@ export class CombatAudioEngine {
 
   constructor() {
     try {
-      if (typeof localStorage !== 'undefined' && localStorage.getItem('ulf_crpg_audio_muted') === 'true') {
-        this.isMuted = true;
+      if (typeof localStorage !== 'undefined') {
+        if (localStorage.getItem('ulf_crpg_audio_muted') === 'true') {
+          this.isMuted = true;
+        }
+        const rawVol = localStorage.getItem('ulf_crpg_audio_volumes');
+        if (rawVol) {
+          const parsed = JSON.parse(rawVol) as { sfx?: number };
+          if (typeof parsed.sfx === 'number' && Number.isFinite(parsed.sfx)) {
+            this.sfxVolume = Math.max(0, Math.min(1, parsed.sfx));
+          }
+        }
       }
     } catch {}
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       const unlockOnGesture = (): void => {
-        this.ensureContextRunning();
+        if (!this.ctx || (this.ctx.state as string) !== 'running') {
+          this.ensureContextRunning();
+        }
       };
-      window.addEventListener('pointerdown', unlockOnGesture, { once: true, passive: true });
-      window.addEventListener('keydown', unlockOnGesture, { once: true, passive: true });
+      window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+      window.addEventListener('touchstart', unlockOnGesture, { passive: true });
+      window.addEventListener('keydown', unlockOnGesture, { passive: true });
     }
+  }
+
+  private getEffectiveMasterGain(): number {
+    return this.isMuted ? 0 : 0.34 * this.sfxVolume;
   }
 
   private initContext(): void {
@@ -100,7 +117,7 @@ export class CombatAudioEngine {
 
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.setValueAtTime(this.isMuted ? 0 : 0.34, this.ctx.currentTime);
+      this.masterGain.gain.setValueAtTime(this.getEffectiveMasterGain(), this.ctx.currentTime);
       this.masterGain.connect(this.ctx.destination);
       this.preloadSamples();
     } catch {
@@ -130,9 +147,34 @@ export class CombatAudioEngine {
     if (!this.ctx) {
       this.initContext();
     }
-    if (this.ctx && this.ctx.state === 'suspended') {
+    if (this.ctx && (this.ctx.state as string) !== 'running') {
       this.ctx.resume().catch(() => {});
     }
+  }
+
+  public suspend(): void {
+    if (this.ctx && this.ctx.state === 'running') {
+      this.ctx.suspend().catch(() => {});
+    }
+  }
+
+  public resume(): void {
+    if (this.isMuted) return;
+    if (this.ctx && (this.ctx.state as string) !== 'running') {
+      this.ctx.resume().catch(() => {});
+    }
+  }
+
+  public setSfxVolume(volume: number): void {
+    const clamped = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 1.0;
+    this.sfxVolume = clamped;
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setValueAtTime(this.getEffectiveMasterGain(), this.ctx.currentTime);
+    }
+  }
+
+  public getSfxVolume(): number {
+    return this.sfxVolume;
   }
 
   public dispose(): void {
@@ -248,7 +290,7 @@ export class CombatAudioEngine {
       }
     } catch {}
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setValueAtTime(muted ? 0 : 0.34, this.ctx.currentTime);
+      this.masterGain.gain.setValueAtTime(this.getEffectiveMasterGain(), this.ctx.currentTime);
     }
   }
 
