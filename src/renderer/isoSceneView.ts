@@ -5025,18 +5025,22 @@ export class IsoSceneView {
       }
     }
 
-    // Perched crows on outdoor fences/signposts that take flight when the player walks near
-    const crowMapKey = `${this.game.map.width}x${this.game.map.height}:${this.game.map.props.length}:${this.cachedIsOutdoor ? '1' : '0'}`;
+    // Perched crows on outdoor fences/signposts/pillars that take flight when the player walks near
+    const crowMapKey = `${this.game.map.id}:${this.game.map.name ?? ''}:${this.game.map.width}x${this.game.map.height}:${this.game.map.props.length}:${this.cachedIsOutdoor ? '1' : '0'}`;
     if (this.perchedCrowsMapKey !== crowMapKey) {
       this.perchedCrowsMapKey = crowMapKey;
       const seed = this.game.map.width * 73 + this.game.map.height * 31 + this.game.map.props.length * 17;
+      const maxCrowsForMap = this.game.map.width >= 34 ? 7 : 5;
       this.perchedCrows = spawnPerchedCrowsForMap(
         this.game.map.props,
         this.cachedIsOutdoor,
-        seed
+        seed,
+        maxCrowsForMap
       );
       this.ambientFauna = spawnAmbientFaunaForMap(
         {
+          id: this.game.map.id,
+          name: this.game.map.name,
           width: this.game.map.width,
           height: this.game.map.height,
           tiles: this.game.map.tiles,
@@ -7290,6 +7294,10 @@ export class IsoSceneView {
     let hasBatchedHpBars = false;
 
     for (const prop of this.game.map.props) {
+      // Non-interactive perched_crow props on outdoor maps are rendered as living spookable 3D crows by AmbientCrowSystem
+      if (prop.kind === 'perched_crow' && !prop.interactive && this.cachedIsOutdoor) {
+        continue;
+      }
       const vis = this.game.fov.getVisibility(prop.x, prop.y);
       if (vis === 'unexplored' && this.game.fogOfWarEnabled && this.bufferMode === 'final_pbr') {
         continue;

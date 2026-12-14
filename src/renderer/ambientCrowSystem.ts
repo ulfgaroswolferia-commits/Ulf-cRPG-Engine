@@ -42,11 +42,29 @@ export interface CrowSpookEvent {
  * Excludes interactive story `perched_crow` props (e.g. `ruiny_kruk`) so story clicks stay intact.
  */
 const PERCH_PROP_HEIGHT_PX: Record<string, number> = {
+  perched_crow: 22,
   wood_fence: 24,
+  wattle_fence: 26,
   graveyard_fence: 30,
   signpost: 42,
-  broken_pillar: 36
+  travel_signpost: 44,
+  broken_pillar: 36,
+  pillar: 48,
+  slavic_well: 38,
+  dead_tree: 52,
+  fallen_log: 18,
+  school_banner: 50,
+  watchtower: 62
 };
+
+const PRIORITY_PERCH_KINDS = new Set([
+  'perched_crow',
+  'wattle_fence',
+  'wood_fence',
+  'graveyard_fence',
+  'travel_signpost',
+  'signpost'
+]);
 
 export const CROW_SPOOK_RADIUS_NORMAL = 3.1;
 export const CROW_SPOOK_RADIUS_STEALTH = 1.65;
@@ -90,20 +108,26 @@ export function spawnPerchedCrowsForMap(
   if (!isOutdoor || props.length === 0 || maxCrows <= 0) return [];
 
   const candidates = props
-    .filter((p) => !p.interactive && p.kind in PERCH_PROP_HEIGHT_PX)
+    .filter((p) => {
+      if (!(p.kind in PERCH_PROP_HEIGHT_PX)) return false;
+      // Preserve interactive story perched_crow props (e.g. ruiny_kruk); allow signposts even when interactive
+      if (p.kind === 'perched_crow' && p.interactive) return false;
+      return true;
+    })
     .map((p) => ({
       prop: p,
+      priority: p.kind === 'perched_crow' ? 0 : PRIORITY_PERCH_KINDS.has(p.kind) ? 1 : 2,
       score: deterministicHash(`${p.id}:${p.x}:${p.y}`, mapSeed)
     }))
-    .sort((a, b) => a.score - b.score);
+    .sort((a, b) => a.priority - b.priority || a.score - b.score);
 
   const crows: PerchedCrow[] = [];
   const minSpacingSq = 3.5 * 3.5;
 
-  for (const { prop, score } of candidates) {
+  for (const { prop, priority, score } of candidates) {
     if (crows.length >= maxCrows) break;
-    // Skip ~35% of candidate groups so not every single fence has a bird
-    if (score > 0.72 && crows.length >= 2) continue;
+    // Always keep explicit perched_crow markers; skip ~28% of secondary perches so placement feels organic
+    if (priority > 0 && score > 0.72 && crows.length >= 2) continue;
 
     const tooClose = crows.some((c) => {
       const dx = c.x - (prop.x + 0.5);
