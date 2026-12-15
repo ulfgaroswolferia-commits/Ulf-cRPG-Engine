@@ -282,10 +282,48 @@ export function generateTilePbrBuffers(
     baseColor = { r: 38, g: 58, b: 34 };
     roughness = 0.86;
     metallic = 0.02;
+  } else if (terrain === 'ash_glass') {
+    baseColor = { r: 60, g: 68, b: 74 };
+    roughness = 0.62;
+    metallic = 0.24;
+  } else if (terrain === 'crater_metal') {
+    baseColor = { r: 70, g: 66, b: 64 };
+    roughness = 0.44;
+    metallic = 0.52;
+  } else if (terrain === 'war_mud') {
+    baseColor = { r: 76, g: 62, b: 46 };
+    roughness = 0.68;
+    metallic = 0.08;
+  } else if (terrain === 'scorched_earth') {
+    baseColor = { r: 50, g: 46, b: 44 };
+    roughness = 0.88;
+    metallic = 0.04;
+  } else if (terrain === 'capital_cobble') {
+    baseColor = { r: 90, g: 88, b: 84 };
+    roughness = 0.56;
+    metallic = 0.14;
+  } else if (terrain === 'sewer_water') {
+    baseColor = { r: 32, g: 54, b: 52 };
+    roughness = 0.14;
+    metallic = 0.65;
+  } else if (terrain === 'coastal_sand') {
+    baseColor = { r: 116, g: 106, b: 86 };
+    roughness = 0.78;
+    metallic = 0.05;
+  } else if (terrain === 'black_glass') {
+    baseColor = { r: 32, g: 40, b: 54 };
+    roughness = 0.18;
+    metallic = 0.58;
   }
 
   const isNatural =
-    terrain === 'forest_grass' || terrain === 'dirt_path' || terrain === 'forest_soil';
+    terrain === 'forest_grass' ||
+    terrain === 'dirt_path' ||
+    terrain === 'forest_soil' ||
+    terrain === 'ash_glass' ||
+    terrain === 'war_mud' ||
+    terrain === 'scorched_earth' ||
+    terrain === 'coastal_sand';
 
   // 1. Render Top Diamond Face with Voronoi Cellular Relief & fBm Micro-Detail (seamless 1px overdraw, no dark grid borders)
   for (let y = 0; y < TILE_HEIGHT; y++) {

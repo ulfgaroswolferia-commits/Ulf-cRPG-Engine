@@ -41,13 +41,21 @@ export interface MicroFoliagePlacement {
 
 const TERRAIN_BLEND_PRIORITY: Record<TileTerrainType, number> = {
   forest_grass: 50,
+  coastal_sand: 44,
   forest_soil: 40,
+  war_mud: 36,
+  scorched_earth: 34,
+  ash_glass: 32,
   dirt_path: 30,
   mossy_cobble: 25,
+  capital_cobble: 24,
+  crater_metal: 22,
   sanctum_marble: 20,
   arcane_inlay: 20,
+  black_glass: 18,
   dungeon_stone: 15,
   stairs_stone: 15,
+  sewer_water: 6,
   abyss_water: 0
 };
 
@@ -383,6 +391,54 @@ function fallbackTerrainRgb(
         r: Math.round(58 * shade),
         g: Math.round(72 * shade),
         b: Math.round(98 * shade)
+      };
+    case 'ash_glass':
+      return {
+        r: Math.round(62 * shade),
+        g: Math.round(72 * shade),
+        b: Math.round(78 * shade)
+      };
+    case 'crater_metal':
+      return {
+        r: Math.round(74 * shade),
+        g: Math.round(70 * shade),
+        b: Math.round(66 * shade)
+      };
+    case 'war_mud':
+      return {
+        r: Math.round(78 * shade),
+        g: Math.round(64 * shade),
+        b: Math.round(48 * shade)
+      };
+    case 'scorched_earth':
+      return {
+        r: Math.round(52 * shade),
+        g: Math.round(48 * shade),
+        b: Math.round(46 * shade)
+      };
+    case 'capital_cobble':
+      return {
+        r: Math.round(92 * shade),
+        g: Math.round(90 * shade),
+        b: Math.round(86 * shade)
+      };
+    case 'sewer_water':
+      return {
+        r: Math.round(34 * shade),
+        g: Math.round(56 * shade),
+        b: Math.round(54 * shade)
+      };
+    case 'coastal_sand':
+      return {
+        r: Math.round(118 * shade),
+        g: Math.round(108 * shade),
+        b: Math.round(88 * shade)
+      };
+    case 'black_glass':
+      return {
+        r: Math.round(34 * shade),
+        g: Math.round(42 * shade),
+        b: Math.round(56 * shade)
       };
     default:
       return {

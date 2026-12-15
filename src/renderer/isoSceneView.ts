@@ -558,7 +558,14 @@ export function isOutdoorMap(map: {
         tile.terrain === 'forest_grass' ||
         tile.terrain === 'dirt_path' ||
         tile.terrain === 'forest_soil' ||
-        tile.terrain === 'abyss_water'
+        tile.terrain === 'abyss_water' ||
+        tile.terrain === 'ash_glass' ||
+        tile.terrain === 'crater_metal' ||
+        tile.terrain === 'war_mud' ||
+        tile.terrain === 'scorched_earth' ||
+        tile.terrain === 'capital_cobble' ||
+        tile.terrain === 'coastal_sand' ||
+        tile.terrain === 'black_glass'
       ) {
         outdoorCount++;
       }

@@ -11,7 +11,15 @@ export type TileTerrainType =
   | 'abyss_water'
   | 'forest_grass'
   | 'dirt_path'
-  | 'forest_soil';
+  | 'forest_soil'
+  | 'ash_glass'
+  | 'crater_metal'
+  | 'war_mud'
+  | 'scorched_earth'
+  | 'capital_cobble'
+  | 'sewer_water'
+  | 'coastal_sand'
+  | 'black_glass';
 
 export type PropKind =
   | 'wall_block'
