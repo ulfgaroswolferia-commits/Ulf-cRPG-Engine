@@ -434,6 +434,81 @@ export type AmbientTimeOfDay = 'swit' | 'dzien' | 'zmierzch' | 'noc';
  * Computes grid tiles threatened by a telegraphed enemy combat intent so the 2.5D
  * battlefield can render pulsing crimson-amber danger zones before the enemy strikes.
  */
+export interface TelegraphVisualStyle {
+  fillColor: number;
+  strokeColor: number;
+  ringColor: number;
+}
+
+/**
+ * Resolves elemental/tactical color palette for boss telegraph ground danger zones.
+ */
+export function getTelegraphVisualStyle(intent: string): TelegraphVisualStyle {
+  if (intent === 'bog_surge') {
+    return { fillColor: 0x16a34a, strokeColor: 0x84cc16, ringColor: 0x4ade80 };
+  }
+  if (intent === 'astral_rift' || intent === 'terror_howl') {
+    return { fillColor: 0x7c3aed, strokeColor: 0x38bdf8, ringColor: 0xa855f7 };
+  }
+  if (intent === 'rally_order') {
+    return { fillColor: 0xd97706, strokeColor: 0xfde047, ringColor: 0xf59e0b };
+  }
+  return { fillColor: 0xdc2626, strokeColor: 0xf59e0b, ringColor: 0xff3b30 };
+}
+
+/**
+ * Returns true if the attacking actor uses a black-powder firearm (musket, arquebus, pistol)
+ * rather than a bow/crossbow, triggering muzzle flash + black-powder smoke + tracer VFX.
+ */
+export function isFirearmAttacker(attacker: {
+  id?: string;
+  name?: string;
+  mainHand?: string | null;
+}): boolean {
+  const text = `${attacker.id ?? ''} ${attacker.name ?? ''} ${attacker.mainHand ?? ''}`.toLowerCase();
+  return /muszkiet|rusznic|pistolet|garlacz|garłacz|arkebuz|strzelec|setnik_hauk|hauk|firearm|musket/.test(
+    text
+  );
+}
+
+export type CombatShockwaveKind = 'synergy' | 'guard_break' | 'execution';
+
+export interface CombatShockwavePalette {
+  ringColor: number;
+  innerColor: number;
+  particleColors: readonly number[];
+  maxRadiusPx: number;
+  durationSec: number;
+}
+
+export function getCombatShockwavePalette(kind: CombatShockwaveKind): CombatShockwavePalette {
+  if (kind === 'guard_break') {
+    return {
+      ringColor: 0x38bdf8,
+      innerColor: 0xe0f2fe,
+      particleColors: [0x7dd3fc, 0x38bdf8, 0xe2e8f0],
+      maxRadiusPx: 50,
+      durationSec: 0.38
+    };
+  }
+  if (kind === 'execution') {
+    return {
+      ringColor: 0xef4444,
+      innerColor: 0xfca5a5,
+      particleColors: [0xef4444, 0xf97316, 0xfef08a],
+      maxRadiusPx: 64,
+      durationSec: 0.48
+    };
+  }
+  return {
+    ringColor: 0xf59e0b,
+    innerColor: 0xfef08a,
+    particleColors: [0xfde047, 0xf59e0b, 0xfffbeb],
+    maxRadiusPx: 54,
+    durationSec: 0.42
+  };
+}
+
 export function getTelegraphThreatTiles(
   originX: number,
   originY: number,
@@ -1010,6 +1085,16 @@ interface ProjectileVfx {
   stickDuration: number;
   color: number;
   stuckAngle?: number;
+  isFirearm?: boolean;
+}
+
+interface CombatShockwaveVfx {
+  x: number;
+  y: number;
+  z: number;
+  life: number;
+  maxLife: number;
+  kind: CombatShockwaveKind;
 }
 
 interface GroundDecalVfx {
@@ -1386,6 +1471,8 @@ export class IsoSceneView {
   private readonly particles: FloatingParticle[] = [];
   private readonly slashArcs: SlashArcVfx[] = [];
   private readonly projectiles: ProjectileVfx[] = [];
+  private readonly combatShockwaves: CombatShockwaveVfx[] = [];
+  private statusAuraSpawnTimer = 0;
   private readonly groundDecals: GroundDecalVfx[] = [];
   private readonly rainRipples: Array<{
     x: number;
@@ -1482,6 +1569,7 @@ export class IsoSceneView {
   private cachedIsOutdoor = true;
   public timeOfDay: AmbientTimeOfDay = 'dzien';
   public getTelegraphedIntent?: (actorId: string) => string | null;
+  public doesTelegraphBreakGuard?: (actorId: string) => boolean;
   public getActorStatusIcons?: (actorId: string) => string[];
   private readonly actorGhostHpRatios = new Map<string, number>();
   private lastHpBarElapsedSec = 0;
@@ -1502,6 +1590,11 @@ export class IsoSceneView {
 
     this.unsubscribeCombatSwing = this.game.addCombatSwingListener((evt) => {
       if (!evt.isProjectile) return;
+      const firearm = isFirearmAttacker({
+        id: evt.attacker.id,
+        name: evt.attacker.recipe?.name,
+        mainHand: evt.attacker.recipe?.equipment?.mainHand
+      });
       const missOffsetX = evt.isMiss ? (Math.random() - 0.5) * 0.55 : 0;
       const missOffsetY = evt.isMiss ? (Math.random() - 0.5) * 0.55 : 0;
       this.spawnProjectileVfx(
@@ -1512,7 +1605,8 @@ export class IsoSceneView {
         evt.target.y + missOffsetY,
         evt.target.z,
         evt.isMiss ? 0x94a3b8 : evt.isHeavy ? 0xf5c451 : 0xdbe4ee,
-        evt.isMiss ? 4.0 : 0
+        evt.isMiss && !firearm ? 4.0 : 0,
+        firearm
       );
     });
 
@@ -1533,6 +1627,11 @@ export class IsoSceneView {
           if (evt.projectileLaunchedAtSwing) {
             return;
           }
+          const firearm = isFirearmAttacker({
+            id: evt.attacker.id,
+            name: evt.attacker.recipe?.name,
+            mainHand: evt.attacker.recipe?.equipment?.mainHand
+          });
           const missOffsetX = isMiss ? (Math.random() - 0.5) * 0.55 : 0;
           const missOffsetY = isMiss ? (Math.random() - 0.5) * 0.55 : 0;
           this.spawnProjectileVfx(
@@ -1543,7 +1642,8 @@ export class IsoSceneView {
             evt.target.y + missOffsetY,
             evt.target.z,
             color,
-            isMiss ? 4.0 : 0
+            isMiss && !firearm ? 4.0 : 0,
+            firearm
           );
         } else {
           this.spawnSlashArc(
@@ -3661,6 +3761,7 @@ export class IsoSceneView {
     this.lastHpBarElapsedSec = this.elapsedSeconds;
     this.slashArcs.length = 0;
     this.projectiles.length = 0;
+    this.combatShockwaves.length = 0;
     this.groundDecals.length = 0;
     this.rainRipples.length = 0;
     this.lightningFlashIntensity = 0;
@@ -5371,6 +5472,106 @@ export class IsoSceneView {
       }
     }
 
+    for (let i = this.combatShockwaves.length - 1; i >= 0; i--) {
+      const sw = this.combatShockwaves[i];
+      sw.life += dt;
+      if (sw.life >= sw.maxLife) {
+        this.combatShockwaves.splice(i, 1);
+      }
+    }
+
+    // Organic status aura particles on combat actors (bleed, poison, burn, stun, blind)
+    if (this.game.combatState.active && !this.reducedMotion && this.getActorStatuses) {
+      this.statusAuraSpawnTimer += dt;
+      const auraInterval = this.isMobilePerfProfile ? 0.65 : 0.44;
+      if (this.statusAuraSpawnTimer >= auraInterval) {
+        this.statusAuraSpawnTimer = 0;
+        const maxParticles = this.isMobilePerfProfile ? 65 : 130;
+        if (this.particles.length < maxParticles) {
+          const combatActors = [this.game.player, ...this.game.npcs];
+          for (const actor of combatActors) {
+            if (!actor.combat?.isAlive) continue;
+            const statuses = this.getActorStatuses(actor.id);
+            if (!statuses || statuses.length === 0) continue;
+            const picked = statuses[Math.floor(Math.random() * statuses.length)].toLowerCase();
+            if (picked.includes('krwaw')) {
+              this.particles.push({
+                x: actor.x + (Math.random() - 0.5) * 0.36,
+                y: actor.y + (Math.random() - 0.5) * 0.36,
+                z: actor.z + 0.55 + Math.random() * 0.45,
+                vx: (Math.random() - 0.5) * 0.25,
+                vy: (Math.random() - 0.5) * 0.25,
+                vz: -(0.75 + Math.random() * 0.45),
+                life: 0,
+                maxLife: 0.48 + Math.random() * 0.25,
+                color: 0xdc2626,
+                size: 1.5 + Math.random() * 0.6,
+                kind: 'blood'
+              });
+            } else if (picked.includes('truciz') || picked.includes('jad')) {
+              this.particles.push({
+                x: actor.x + (Math.random() - 0.5) * 0.42,
+                y: actor.y + (Math.random() - 0.5) * 0.42,
+                z: actor.z + 0.4 + Math.random() * 0.5,
+                vx: (Math.random() - 0.5) * 0.16,
+                vy: (Math.random() - 0.5) * 0.16,
+                vz: 0.38 + Math.random() * 0.26,
+                life: 0,
+                maxLife: 0.85 + Math.random() * 0.45,
+                color: 0x84cc16,
+                size: 1.8 + Math.random() * 0.8,
+                kind: 'mote',
+                phase: Math.random() * Math.PI * 2
+              });
+            } else if (picked.includes('podpal') || picked.includes('ogien') || picked.includes('ogień')) {
+              this.particles.push({
+                x: actor.x + (Math.random() - 0.5) * 0.38,
+                y: actor.y + (Math.random() - 0.5) * 0.38,
+                z: actor.z + 0.45 + Math.random() * 0.55,
+                vx: (Math.random() - 0.5) * 0.28,
+                vy: (Math.random() - 0.5) * 0.28,
+                vz: 0.85 + Math.random() * 0.5,
+                life: 0,
+                maxLife: 0.52 + Math.random() * 0.3,
+                color: Math.random() < 0.5 ? 0xf97316 : 0xfacc15,
+                size: 1.4 + Math.random() * 0.7,
+                kind: 'ember'
+              });
+            } else if (picked.includes('oglus') || picked.includes('ogłus')) {
+              const ang = Math.random() * Math.PI * 2;
+              this.particles.push({
+                x: actor.x + Math.cos(ang) * 0.28,
+                y: actor.y + Math.sin(ang) * 0.28,
+                z: actor.z + 1.35 + Math.random() * 0.2,
+                vx: -Math.sin(ang) * 0.55,
+                vy: Math.cos(ang) * 0.55,
+                vz: 0.04,
+                life: 0,
+                maxLife: 0.6 + Math.random() * 0.25,
+                color: 0xfef08a,
+                size: 1.6 + Math.random() * 0.5,
+                kind: 'ember'
+              });
+            } else if (picked.includes('oslep') || picked.includes('oślep')) {
+              this.particles.push({
+                x: actor.x + (Math.random() - 0.5) * 0.32,
+                y: actor.y + (Math.random() - 0.5) * 0.32,
+                z: actor.z + 1.05 + Math.random() * 0.25,
+                vx: (Math.random() - 0.5) * 0.14,
+                vy: (Math.random() - 0.5) * 0.14,
+                vz: 0.16 + Math.random() * 0.12,
+                life: 0,
+                maxLife: 0.9 + Math.random() * 0.4,
+                color: 0x475569,
+                size: 5.5 + Math.random() * 3.0,
+                kind: 'smoke'
+              });
+            }
+          }
+        }
+      }
+    }
+
     for (const [actorId, flash] of this.hitFlashTimers) {
       flash.life += dt;
       if (flash.life >= flash.maxLife) {
@@ -5803,7 +6004,8 @@ export class IsoSceneView {
     toY: number,
     targetZ: number,
     color = 0xe2e8f0,
-    stickDuration = 0
+    stickDuration = 0,
+    isFirearm = false
   ): void {
     this.projectiles.push({
       startX: fromX,
@@ -5813,10 +6015,95 @@ export class IsoSceneView {
       targetY: toY,
       targetZ,
       life: 0,
-      flightDuration: 0.18,
-      stickDuration,
-      color
+      flightDuration: isFirearm ? 0.09 : 0.18,
+      stickDuration: isFirearm ? 0 : stickDuration,
+      color: isFirearm ? 0xf97316 : color,
+      isFirearm
     });
+
+    if (isFirearm && !this.reducedMotion) {
+      const dx = toX - fromX;
+      const dy = toY - fromY;
+      const dist = Math.max(0.01, Math.hypot(dx, dy));
+      const nx = dx / dist;
+      const ny = dy / dist;
+      const muzzleX = fromX + nx * 0.35;
+      const muzzleY = fromY + ny * 0.35;
+      // Crisp muzzle flash sparks
+      const flashCount = this.isMobilePerfProfile ? 3 : 5;
+      const flashColors = [0xffffff, 0xfef08a, 0xf97316];
+      for (let i = 0; i < flashCount; i++) {
+        this.particles.push({
+          x: muzzleX + (Math.random() - 0.5) * 0.12,
+          y: muzzleY + (Math.random() - 0.5) * 0.12,
+          z: startZ + 0.92 + (Math.random() - 0.5) * 0.14,
+          vx: nx * (1.2 + Math.random() * 1.4) + (Math.random() - 0.5) * 0.7,
+          vy: ny * (1.2 + Math.random() * 1.4) + (Math.random() - 0.5) * 0.7,
+          vz: (Math.random() - 0.3) * 0.5,
+          life: 0,
+          maxLife: 0.14 + Math.random() * 0.1,
+          color: flashColors[i % flashColors.length],
+          size: 2.2 + Math.random() * 1.2,
+          kind: 'ember'
+        });
+      }
+      // Billowing white-grey black-powder smoke cloud drifting away from barrel
+      const smokeCount = this.isMobilePerfProfile ? 4 : 7;
+      for (let i = 0; i < smokeCount; i++) {
+        this.particles.push({
+          x: muzzleX + nx * (i * 0.09) + (Math.random() - 0.5) * 0.22,
+          y: muzzleY + ny * (i * 0.09) + (Math.random() - 0.5) * 0.22,
+          z: startZ + 0.88 + Math.random() * 0.25,
+          vx: nx * (0.35 + Math.random() * 0.45) + (Math.random() - 0.5) * 0.25,
+          vy: ny * (0.35 + Math.random() * 0.45) + (Math.random() - 0.5) * 0.25,
+          vz: 0.32 + Math.random() * 0.28,
+          life: 0,
+          maxLife: 0.95 + Math.random() * 0.75,
+          color: i % 2 === 0 ? 0xe2e8f0 : 0xcbd5e1,
+          size: 7 + Math.random() * 6,
+          kind: 'smoke'
+        });
+      }
+    }
+  }
+
+  /**
+   * Spawns an expanding isometric shockwave ring + themed particle burst on synergy, Guard Break, or Execution.
+   */
+  public spawnCombatShockwave(
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+    kind: CombatShockwaveKind
+  ): void {
+    const palette = getCombatShockwavePalette(kind);
+    this.combatShockwaves.push({
+      x: worldX,
+      y: worldY,
+      z: worldZ,
+      life: 0,
+      maxLife: palette.durationSec,
+      kind
+    });
+    if (this.reducedMotion) return;
+    const count = this.isMobilePerfProfile ? 5 : 10;
+    for (let i = 0; i < count; i++) {
+      const ang = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+      const spd = 1.2 + Math.random() * 1.4;
+      this.particles.push({
+        x: worldX,
+        y: worldY,
+        z: worldZ + 0.45 + Math.random() * 0.35,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        vz: 0.75 + Math.random() * 0.95,
+        life: 0,
+        maxLife: 0.32 + Math.random() * 0.24,
+        color: palette.particleColors[i % palette.particleColors.length],
+        size: 1.8 + Math.random() * 1.0,
+        kind: 'ember'
+      });
+    }
   }
 
   public spawnGroundDecal(
@@ -8574,7 +8861,9 @@ export class IsoSceneView {
                 const pulse = this.reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(this.elapsedSeconds * 7.5);
 
                 if (telegraphedIntent) {
-                  // Draw pulsing crimson-amber danger diamonds on ground layer (beneath all actors & props)
+                  // Draw pulsing themed danger diamonds on ground layer (beneath all actors & props)
+                  const style = getTelegraphVisualStyle(telegraphedIntent);
+                  const breaksGuard = Boolean(this.doesTelegraphBreakGuard?.(actor.id));
                   const threatTiles = getTelegraphThreatTiles(
                     actor.tileX,
                     actor.tileY,
@@ -8582,6 +8871,7 @@ export class IsoSceneView {
                     mapW,
                     mapH
                   );
+                  let playerThreatCenter: { x: number; y: number } | null = null;
                   for (const tt of threatTiles) {
                     const tileObj = this.game.map.tiles[tt.y]?.[tt.x];
                     if (!tileObj || !tileObj.walkable) continue;
@@ -8593,6 +8883,11 @@ export class IsoSceneView {
                       this.rotation
                     );
                     const centerScr = gridToScreen(rotT.rx, rotT.ry, tileObj.z);
+                    const isPlayerTile =
+                      tt.x === this.game.player.tileX && tt.y === this.game.player.tileY;
+                    if (isPlayerTile) {
+                      playerThreatCenter = centerScr;
+                    }
                     this.cursorAndPathGraphics
                       .poly([
                         centerScr.x,
@@ -8604,16 +8899,41 @@ export class IsoSceneView {
                         centerScr.x - 32,
                         centerScr.y
                       ])
-                      .fill({ color: 0xdc2626, alpha: 0.14 + pulse * 0.14 })
-                      .stroke({ color: 0xf59e0b, width: 1.5, alpha: 0.45 + pulse * 0.4 });
+                      .fill({
+                        color: style.fillColor,
+                        alpha: (isPlayerTile ? 0.28 : 0.14) + pulse * (isPlayerTile ? 0.18 : 0.14)
+                      })
+                      .stroke({
+                        color: isPlayerTile ? 0xffffff : style.strokeColor,
+                        width: isPlayerTile ? 2.4 : 1.5,
+                        alpha: (isPlayerTile ? 0.72 : 0.45) + pulse * 0.28
+                      });
+                  }
+                  if (playerThreatCenter) {
+                    const badgeText = breaksGuard ? '💥 ŁAMIE GARDĘ!' : '⚠️ STREFA';
+                    const warnBadge = this.displayPool.text(
+                      badgeText,
+                      `telegraph_player_warn_${actor.id}`,
+                      () => ({
+                        fontFamily: 'system-ui, -apple-system, sans-serif',
+                        fontSize: 11,
+                        fontWeight: '800',
+                        fill: breaksGuard ? 0xfef08a : 0xffedd5,
+                        stroke: { color: 0x1a0b0b, width: 3.2 }
+                      })
+                    );
+                    warnBadge.anchor.set(0.5, 1);
+                    warnBadge.x = playerThreatCenter.x;
+                    warnBadge.y = playerThreatCenter.y - 68 - pulse * 3;
+                    this.debugOverlayContainer.addChild(warnBadge);
                   }
                   // Double pulsing danger ring beneath the telegraphing enemy
                   const warnR = 25 + pulse * 3.5;
                   shadowGfx
                     .ellipse(groundScrX, groundScrY, warnR, warnR * 0.5)
-                    .stroke({ color: 0xff3b30, width: 2.8, alpha: 0.72 + pulse * 0.25 })
+                    .stroke({ color: style.ringColor, width: 2.8, alpha: 0.72 + pulse * 0.25 })
                     .ellipse(groundScrX, groundScrY, warnR + 4, (warnR + 4) * 0.5)
-                    .stroke({ color: 0xf59e0b, width: 1.4, alpha: 0.45 + pulse * 0.4 });
+                    .stroke({ color: style.strokeColor, width: 1.4, alpha: 0.45 + pulse * 0.4 });
                 }
 
                 const ringRadius = isActiveTurn ? 24 + Math.sin(this.elapsedSeconds * 8) * 2.2 : 21;
@@ -9576,36 +9896,51 @@ export class IsoSceneView {
 
       if (inFlight) {
         const t = pr.life / Math.max(0.01, pr.flightDuration);
-        const arcH = Math.min(28, 10 + Math.hypot(scrEnd.x - scrStart.x, scrEnd.y - scrStart.y) * 0.08);
+        const arcH = pr.isFirearm
+          ? 2.5
+          : Math.min(28, 10 + Math.hypot(scrEnd.x - scrStart.x, scrEnd.y - scrStart.y) * 0.08);
         const head = computeProjectileArcPoint(scrStart.x, scrStart.y - 26, scrEnd.x, scrEnd.y - 22, t, arcH);
         const tail = computeProjectileArcPoint(
           scrStart.x,
           scrStart.y - 26,
           scrEnd.x,
           scrEnd.y - 22,
-          Math.max(0, t - 0.28),
+          Math.max(0, t - (pr.isFirearm ? 0.55 : 0.28)),
           arcH
         );
         const cosA = Math.cos(head.angle);
         const sinA = Math.sin(head.angle);
-        // Subtle white air streak
-        prGfx
-          .moveTo(tail.x, tail.y)
-          .lineTo(head.x, head.y)
-          .stroke({ color: 0xf8fafc, width: 1.8, alpha: 0.52 });
-        // Wooden arrow shaft + steel tip + pale fletching
-        prGfx
-          .moveTo(head.x - cosA * 14, head.y - sinA * 14)
-          .lineTo(head.x, head.y)
-          .stroke({ color: 0x5c3d24, width: 2.2, alpha: 0.95 })
-          .moveTo(head.x, head.y)
-          .lineTo(head.x + cosA * 4, head.y + sinA * 4)
-          .stroke({ color: 0xe2e8f0, width: 2.6, alpha: 0.98 })
-          .moveTo(head.x - cosA * 14, head.y - sinA * 14)
-          .lineTo(head.x - cosA * 17 - sinA * 3, head.y - sinA * 17 + cosA * 3)
-          .moveTo(head.x - cosA * 14, head.y - sinA * 14)
-          .lineTo(head.x - cosA * 17 + sinA * 3, head.y - sinA * 17 - cosA * 3)
-          .stroke({ color: 0xe5e7eb, width: 1.4, alpha: 0.9 });
+        if (pr.isFirearm) {
+          // Blazing hot musket ball tracer + bright white-gold core
+          prGfx
+            .moveTo(tail.x, tail.y)
+            .lineTo(head.x, head.y)
+            .stroke({ color: 0xf97316, width: 3.4, alpha: 0.68 })
+            .moveTo(tail.x + (head.x - tail.x) * 0.35, tail.y + (head.y - tail.y) * 0.35)
+            .lineTo(head.x, head.y)
+            .stroke({ color: 0xfef08a, width: 1.8, alpha: 0.94 })
+            .circle(head.x, head.y, 2.2)
+            .fill({ color: 0xffffff, alpha: 0.98 });
+        } else {
+          // Subtle white air streak
+          prGfx
+            .moveTo(tail.x, tail.y)
+            .lineTo(head.x, head.y)
+            .stroke({ color: 0xf8fafc, width: 1.8, alpha: 0.52 });
+          // Wooden arrow shaft + steel tip + pale fletching
+          prGfx
+            .moveTo(head.x - cosA * 14, head.y - sinA * 14)
+            .lineTo(head.x, head.y)
+            .stroke({ color: 0x5c3d24, width: 2.2, alpha: 0.95 })
+            .moveTo(head.x, head.y)
+            .lineTo(head.x + cosA * 4, head.y + sinA * 4)
+            .stroke({ color: 0xe2e8f0, width: 2.6, alpha: 0.98 })
+            .moveTo(head.x - cosA * 14, head.y - sinA * 14)
+            .lineTo(head.x - cosA * 17 - sinA * 3, head.y - sinA * 17 + cosA * 3)
+            .moveTo(head.x - cosA * 14, head.y - sinA * 14)
+            .lineTo(head.x - cosA * 17 + sinA * 3, head.y - sinA * 17 - cosA * 3)
+            .stroke({ color: 0xe5e7eb, width: 1.4, alpha: 0.9 });
+        }
       } else if (pr.stickDuration > 0) {
         const stickElapsed = pr.life - pr.flightDuration;
         const fade = stickElapsed > pr.stickDuration - 1.0 ? Math.max(0, pr.stickDuration - stickElapsed) : 1.0;
@@ -9625,6 +9960,25 @@ export class IsoSceneView {
           .stroke({ color: 0xd1d5db, width: 1.5, alpha: 0.8 * fade });
       }
       this.sortedObjectLayer.addChild(prGfx);
+    }
+
+    // 8. Render Expanding Isometric Combat Shockwaves (Synergy, Guard Break, Execution)
+    for (const sw of this.combatShockwaves) {
+      const progress = Math.min(1, sw.life / Math.max(0.01, sw.maxLife));
+      const eased = 1 - Math.pow(1 - progress, 2.2);
+      const palette = getCombatShockwavePalette(sw.kind);
+      const rotSw = toRotatedContinuous(sw.x, sw.y, mapW, mapH, this.rotation);
+      const scrSw = gridToScreen(rotSw.rx, rotSw.ry, sw.z);
+      const radiusX = 12 + eased * palette.maxRadiusPx;
+      const radiusY = radiusX * 0.5;
+      const alpha = Math.max(0, (1 - progress) * 0.85);
+      const swGfx = this.displayPool.graphics();
+      swGfx
+        .ellipse(scrSw.x, scrSw.y, radiusX, radiusY)
+        .stroke({ color: palette.ringColor, width: 3.2 * (1 - progress * 0.55), alpha })
+        .ellipse(scrSw.x, scrSw.y, Math.max(4, radiusX - 4), Math.max(2, radiusY - 2))
+        .stroke({ color: palette.innerColor, width: 1.4, alpha: alpha * 0.72 });
+      this.sortedObjectLayer.addChild(swGfx);
     }
 
     this.displayPool.endFrame();
