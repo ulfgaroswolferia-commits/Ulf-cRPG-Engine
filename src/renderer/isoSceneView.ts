@@ -5066,6 +5066,32 @@ export class IsoSceneView {
           phase: Math.random() * Math.PI * 2,
           variant: Math.floor(Math.random() * 3)
         });
+      } else if (
+        this.cachedIsOutdoor &&
+        biomeKind === 'woodland' &&
+        (this.timeOfDay === 'dzien' || this.timeOfDay === 'swit') &&
+        moteCount < (this.isMobilePerfProfile ? 5 : 11) &&
+        roll < 0.88
+      ) {
+        // Sunlit golden woodland pollen & floating seeds across Prologue & Act I–II wilds/hubs
+        const wx = Math.max(1, Math.min(mapW - 2, px + (Math.random() - 0.5) * 16));
+        const wy = Math.max(1, Math.min(mapH - 2, py + (Math.random() - 0.5) * 16));
+        const wz = this.game.map.tiles[Math.floor(wy)]?.[Math.floor(wx)]?.z ?? 0;
+        const pollenColors = [0xfef3c7, 0xfde68a, 0xe7e5e4];
+        this.particles.push({
+          x: wx,
+          y: wy,
+          z: wz + 0.35 + Math.random() * 1.4,
+          vx: 0.14 + Math.random() * 0.14,
+          vy: (Math.random() - 0.5) * 0.12,
+          vz: 0.04 + Math.random() * 0.08,
+          life: 0,
+          maxLife: 3.6 + Math.random() * 2.4,
+          color: pollenColors[Math.floor(Math.random() * pollenColors.length)],
+          size: 1.1 + Math.random() * 0.6,
+          kind: 'mote',
+          phase: Math.random() * Math.PI * 2
+        });
       } else if (!this.cachedIsOutdoor && dustCount < 12 && roll < 0.72) {
         // Subtle subterranean dust specks in crypts & mines
         const dx = Math.max(1, Math.min(mapW - 2, px + (Math.random() - 0.5) * 12));
