@@ -117,9 +117,12 @@ import {
   type WeatherMode
 } from '../rpg/gameLoop';
 import {
+  BIOME_COLOR_GRADES,
+  type BiomeColorGrade,
   createAtmosphericPostFilter,
   evaluateDeferredPbrLightAtPoint,
   RenderBufferMode,
+  resolveBiomeAtmosphereProfile,
   ScreenSpacePointLight,
   updateAtmosphericFilterUniforms
 } from './deferredPipeline';
@@ -601,11 +604,47 @@ export function isTallOccludablePropKind(kind: PropKind): boolean {
 }
 
 /**
- * Returns true if the prop emits soft hearth/chimney smoke (cottages, taverns, smithies, lit campfires).
+ * Returns true if the prop emits soft hearth/chimney smoke or steam
+ * (cottages, taverns, smithies, lit campfires, and Act III–V industrial/smoldering landmarks).
  */
-export function isSmokeEmittingProp(prop: { kind: PropKind; isOpen?: boolean }): boolean {
+export function isSmokeEmittingProp(prop: { id?: string; kind: PropKind; isOpen?: boolean }): boolean {
   if (prop.kind === 'slavic_cottage') return true;
   if (prop.kind === 'campfire') return prop.isOpen !== false;
+  if (prop.id && /^(kuz_kowadlo|rl_kadlub|obs_altar_kuznia|wr_szpital)$/i.test(prop.id)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true for water terrains that should receive animated surface ripples,
+ * shoreline foam, and warm light reflections.
+ */
+export function isAnimatedWaterTerrain(terrain: TileTerrainType | undefined): boolean {
+  return terrain === 'abyss_water' || terrain === 'sewer_water';
+}
+
+/**
+ * Returns true when walking over this terrain leaves subtle fading footprints
+ * (mud, sand, ash/glass dust, scorched earth, forest soil, or rain-soaked dirt/grass).
+ */
+export function isSoftFootprintTerrain(
+  terrain: TileTerrainType | undefined,
+  weather: WeatherMode
+): boolean {
+  if (!terrain) return false;
+  if (
+    terrain === 'war_mud' ||
+    terrain === 'coastal_sand' ||
+    terrain === 'ash_glass' ||
+    terrain === 'scorched_earth' ||
+    terrain === 'forest_soil'
+  ) {
+    return true;
+  }
+  if (weather === 'rain' && (terrain === 'dirt_path' || terrain === 'forest_grass')) {
+    return true;
+  }
   return false;
 }
 
@@ -798,7 +837,7 @@ export function isScreenPointOutsideCameraDeadzone(
 }
 
 export type CombatAttackVfxKind = 'slash' | 'thrust' | 'claw' | 'projectile';
-export type GroundDecalKind = 'blood' | 'ichor' | 'ash';
+export type GroundDecalKind = 'blood' | 'ichor' | 'ash' | 'footprint' | 'scorch' | 'glass_crack';
 
 /**
  * Determines the weapon/creature attack VFX style from attacker equipment, creature type, and distance.
@@ -823,10 +862,14 @@ export function resolveCombatAttackVfxKind(
 }
 
 /**
- * Selects grounded dark-Slavic battle decal type for an actor (blood, swamp ichor, or spectral ash).
+ * Selects grounded dark-Slavic battle decal type for an actor (blood, swamp ichor, spectral ash,
+ * or shattered star-glass for Act III/VI astral constructs).
  */
 export function resolveActorDecalKind(actor: { id?: string; name?: string }): GroundDecalKind {
   const identity = `${actor.id ?? ''} ${actor.name ?? ''}`.toLowerCase();
+  if (/pełnomocnik|pelnomocnik|strażnik.*szkł|straznik.*szkl|sługa wiru|sluga wiru|kustosz|szeptacz|istot/.test(identity)) {
+    return 'glass_crack';
+  }
   if (/upior|upiór|zmora|zjawa|widmo|blednik|błędnik|ognik/.test(identity)) {
     return 'ash';
   }
@@ -977,6 +1020,8 @@ interface GroundDecalVfx {
   radius: number;
   alpha: number;
   seed: number;
+  life?: number;
+  maxLife?: number;
 }
 
 interface ShockwaveRingVfx {
@@ -1419,9 +1464,16 @@ export class IsoSceneView {
   private cachedArcaneProps: WorldPropEntity[] = [];
   private cachedTreeProps: WorldPropEntity[] = [];
   private cachedSmokeProps: WorldPropEntity[] = [];
-  private cachedAbyssWaterTiles: Array<{ x: number; y: number; z: number }> = [];
+  private cachedAbyssWaterTiles: Array<{
+    x: number;
+    y: number;
+    z: number;
+    kind: 'abyss_water' | 'sewer_water';
+    shoreMask: number;
+  }> = [];
   private cachedAbyssWaterMapRef: unknown = null;
   private cachedAbyssWaterMapRev = -1;
+  private cachedBiomeProfile: BiomeColorGrade = BIOME_COLOR_GRADES.woodland;
   private readonly ambientBirds: AmbientBird[] = [];
   private ambientBirdCooldown = 2.5;
   private perchedCrows: PerchedCrow[] = [];
@@ -4741,6 +4793,7 @@ export class IsoSceneView {
         );
         this.cachedSmokeProps = this.game.map.props.filter((p) => isSmokeEmittingProp(p));
         this.cachedIsOutdoor = isOutdoorMap(this.game.map);
+        this.cachedBiomeProfile = resolveBiomeAtmosphereProfile(this.game.map);
       }
 
       const smokeInterval = this.isMobilePerfProfile ? 0.42 : 0.24;
@@ -4809,6 +4862,7 @@ export class IsoSceneView {
       let mothCount = 0;
       let mistCount = 0;
       let dustCount = 0;
+      let moteCount = 0;
       for (const existing of this.particles) {
         if (existing.kind === 'leaf') leafCount += 1;
         else if (existing.kind === 'ember') emberCount += 1;
@@ -4816,7 +4870,9 @@ export class IsoSceneView {
         else if (existing.kind === 'moth') mothCount += 1;
         else if (existing.kind === 'mist') mistCount += 1;
         else if (existing.kind === 'dust') dustCount += 1;
+        else if (existing.kind === 'mote') moteCount += 1;
       }
+      const biomeKind = this.cachedBiomeProfile.kind;
 
       const roll = Math.random();
       if (
@@ -4936,6 +4992,80 @@ export class IsoSceneView {
           phase: Math.random() * Math.PI * 2,
           variant: Math.floor(Math.random() * 3)
         });
+      } else if (
+        biomeKind === 'war_front' &&
+        emberCount < (this.isMobilePerfProfile ? 7 : 15) &&
+        roll < 0.92
+      ) {
+        // Drifting warm battlefield ash & smoldering embers on Act IVa Front & scorched maps
+        const ax = Math.max(1, Math.min(mapW - 2, px + (Math.random() - 0.5) * 16));
+        const ay = Math.max(1, Math.min(mapH - 2, py + (Math.random() - 0.5) * 16));
+        const az = this.game.map.tiles[Math.floor(ay)]?.[Math.floor(ax)]?.z ?? 0;
+        const isWarmEmber = Math.random() < 0.42;
+        this.particles.push({
+          x: ax,
+          y: ay,
+          z: az + 0.25 + Math.random() * 1.4,
+          vx: 0.34 + Math.random() * 0.24,
+          vy: (Math.random() - 0.5) * 0.16,
+          vz: isWarmEmber ? 0.22 + Math.random() * 0.24 : -0.06 + Math.random() * 0.14,
+          life: 0,
+          maxLife: 2.2 + Math.random() * 1.8,
+          color: isWarmEmber ? 0xf97316 : 0x78716c,
+          size: isWarmEmber ? 1.3 + Math.random() * 0.6 : 1.8 + Math.random() * 0.9,
+          kind: 'ember'
+        });
+      } else if (
+        (biomeKind === 'astral_glass' || biomeKind === 'void_vortex') &&
+        moteCount < (this.isMobilePerfProfile ? 6 : 14) &&
+        roll < 0.94
+      ) {
+        // Luminous cyan/violet astral motes drifting gently upward in Act III Gwiazdy & Act VI Wir
+        const mx = Math.max(1, Math.min(mapW - 2, px + (Math.random() - 0.5) * 16));
+        const my = Math.max(1, Math.min(mapH - 2, py + (Math.random() - 0.5) * 16));
+        const mz = this.game.map.tiles[Math.floor(my)]?.[Math.floor(mx)]?.z ?? 0;
+        const astralPalette =
+          biomeKind === 'void_vortex'
+            ? [0xc084fc, 0x38bdf8, 0xe879f9]
+            : [0x7dd3fc, 0xa5f3fc, 0xc4b5fd];
+        this.particles.push({
+          x: mx,
+          y: my,
+          z: mz + 0.3 + Math.random() * 1.3,
+          vx: (Math.random() - 0.5) * 0.16,
+          vy: (Math.random() - 0.5) * 0.16,
+          vz: 0.16 + Math.random() * 0.22,
+          life: 0,
+          maxLife: 2.8 + Math.random() * 2.0,
+          color: astralPalette[Math.floor(Math.random() * astralPalette.length)],
+          size: 1.4 + Math.random() * 0.7,
+          kind: 'mote',
+          phase: Math.random() * Math.PI * 2
+        });
+      } else if (
+        biomeKind === 'sea_harbor' &&
+        mistCount < (this.isMobilePerfProfile ? 5 : 10) &&
+        roll < 0.9
+      ) {
+        // Light salty sea-spray mist wisps drifting across Act V Jarnowo harbor & coast
+        const sx = Math.max(1, Math.min(mapW - 2, px + (Math.random() - 0.5) * 16));
+        const sy = Math.max(1, Math.min(mapH - 2, py + (Math.random() - 0.5) * 16));
+        const sz = this.game.map.tiles[Math.floor(sy)]?.[Math.floor(sx)]?.z ?? 0;
+        this.particles.push({
+          x: sx,
+          y: sy,
+          z: sz + 0.22,
+          vx: 0.32 + Math.random() * 0.18,
+          vy: -0.06 + (Math.random() - 0.5) * 0.1,
+          vz: 0.03,
+          life: 0,
+          maxLife: 4.0 + Math.random() * 2.0,
+          color: 0xe0f2fe,
+          size: 22 + Math.random() * 14,
+          kind: 'mist',
+          phase: Math.random() * Math.PI * 2,
+          variant: Math.floor(Math.random() * 3)
+        });
       } else if (!this.cachedIsOutdoor && dustCount < 12 && roll < 0.72) {
         // Subtle subterranean dust specks in crypts & mines
         const dx = Math.max(1, Math.min(mapW - 2, px + (Math.random() - 0.5) * 12));
@@ -4955,6 +5085,16 @@ export class IsoSceneView {
           kind: 'dust',
           phase: Math.random() * Math.PI * 2
         });
+      }
+    }
+
+    for (let i = this.groundDecals.length - 1; i >= 0; i--) {
+      const d = this.groundDecals[i];
+      if (d.maxLife !== undefined) {
+        d.life = (d.life ?? 0) + dt;
+        if (d.life >= d.maxLife) {
+          this.groundDecals.splice(i, 1);
+        }
       }
     }
 
@@ -5660,16 +5800,47 @@ export class IsoSceneView {
     kind: GroundDecalKind,
     scale = 1.0
   ): void {
+    const isFootprint = kind === 'footprint';
+    if (isFootprint) {
+      let fpCount = 0;
+      for (const existing of this.groundDecals) {
+        if (existing.kind === 'footprint') fpCount += 1;
+      }
+      const maxFootprints = this.isMobilePerfProfile ? 12 : 24;
+      if (fpCount >= maxFootprints) {
+        const oldestFpIdx = this.groundDecals.findIndex((d) => d.kind === 'footprint');
+        if (oldestFpIdx >= 0) this.groundDecals.splice(oldestFpIdx, 1);
+      }
+    }
     this.groundDecals.push({
-      x: worldX + (Math.random() - 0.5) * 0.42,
-      y: worldY + (Math.random() - 0.5) * 0.42,
+      x: isFootprint ? worldX : worldX + (Math.random() - 0.5) * 0.42,
+      y: isFootprint ? worldY : worldY + (Math.random() - 0.5) * 0.42,
       z: worldZ,
       kind,
-      radius: (kind === 'blood' ? 5.5 + Math.random() * 3.5 : 10 + Math.random() * 5) * scale,
-      alpha: kind === 'ash' ? 0.34 : kind === 'blood' ? 0.46 + Math.random() * 0.14 : 0.48 + Math.random() * 0.14,
-      seed: Math.random() * 100
+      radius:
+        kind === 'footprint'
+          ? 2.8 * scale
+          : kind === 'scorch'
+            ? (16 + Math.random() * 5) * scale
+            : kind === 'glass_crack'
+              ? (11 + Math.random() * 4) * scale
+              : (kind === 'blood' ? 5.5 + Math.random() * 3.5 : 10 + Math.random() * 5) * scale,
+      alpha:
+        kind === 'footprint'
+          ? 0.34
+          : kind === 'scorch'
+            ? 0.58
+            : kind === 'glass_crack'
+              ? 0.52
+              : kind === 'ash'
+                ? 0.34
+                : kind === 'blood'
+                  ? 0.46 + Math.random() * 0.14
+                  : 0.48 + Math.random() * 0.14,
+      seed: Math.random() * 100,
+      ...(isFootprint ? { life: 0, maxLife: 9.0 } : {})
     });
-    if (this.groundDecals.length > 65) {
+    if (this.groundDecals.length > 85) {
       this.groundDecals.shift();
     }
   }
@@ -5678,12 +5849,16 @@ export class IsoSceneView {
     const tx = Math.floor(worldX);
     const ty = Math.floor(worldY);
     const tile = this.game.map.tiles[ty]?.[tx];
-    const isWater = tile?.terrain === 'abyss_water';
+    const isWater = isAnimatedWaterTerrain(tile?.terrain);
     const isStone =
       tile?.terrain === 'mossy_cobble' ||
+      tile?.terrain === 'capital_cobble' ||
       tile?.terrain === 'dungeon_stone' ||
       tile?.terrain === 'sanctum_marble';
     const color = isWater ? 0xa5d8ff : isStone ? 0x9ca3af : 0x9c8b73;
+    if (!this.reducedMotion && isSoftFootprintTerrain(tile?.terrain, this.game.activeWeather)) {
+      this.spawnGroundDecal(worldX, worldY, worldZ, 'footprint', 1.0);
+    }
     for (let i = 0; i < count; i++) {
       this.particles.push({
         x: worldX + (Math.random() - 0.5) * 0.28,
@@ -6015,12 +6190,55 @@ export class IsoSceneView {
       }
     }
 
-    // Persistent dark-Slavic battle ground decals (blood, swamp ichor, spectral ash) beneath shadows & actors
+    // Persistent dark-Slavic battle & terrain ground decals (blood, ichor, ash, scorch, glass_crack, fading footprints)
     if (this.bufferMode === 'final_pbr' && this.groundDecals.length > 0) {
-      const decalGfx = this.groundShadowsGraphics;
+      const decalGfx = this.groundDecals.length > 0 ? this.groundShadowsGraphics : this.groundShadowsGraphics;
       for (const d of this.groundDecals) {
         const rotD = toRotatedContinuous(d.x, d.y, mapW, mapH, this.rotation);
         const scrD = gridToScreen(rotD.rx, rotD.ry, d.z);
+        const fadeFactor =
+          d.maxLife !== undefined && d.maxLife > 0
+            ? Math.max(0, 1 - (d.life ?? 0) / d.maxLife)
+            : 1.0;
+        const alpha = d.alpha * fadeFactor;
+        if (alpha <= 0.01) continue;
+
+        if (d.kind === 'footprint') {
+          const offset = (d.seed % 2 >= 1 ? 1 : -1) * 2.2;
+          decalGfx
+            .ellipse(scrD.x - 2.2, scrD.y + offset * 0.35, d.radius * 0.85, d.radius * 0.42)
+            .fill({ color: 0x1c1917, alpha: alpha * 0.85 })
+            .ellipse(scrD.x + 2.4, scrD.y - offset * 0.35, d.radius * 0.85, d.radius * 0.42)
+            .fill({ color: 0x1c1917, alpha: alpha * 0.72 });
+          continue;
+        }
+
+        if (d.kind === 'scorch') {
+          decalGfx
+            .ellipse(scrD.x, scrD.y, d.radius, d.radius * 0.5)
+            .fill({ color: 0x141210, alpha: alpha * 0.82 })
+            .ellipse(scrD.x, scrD.y, d.radius * 0.62, d.radius * 0.31)
+            .fill({ color: 0x292524, alpha: alpha * 0.65 })
+            .ellipse(scrD.x, scrD.y, d.radius * 0.28, d.radius * 0.14)
+            .fill({ color: 0x7c2d12, alpha: alpha * 0.42 });
+          continue;
+        }
+
+        if (d.kind === 'glass_crack') {
+          decalGfx
+            .ellipse(scrD.x, scrD.y, d.radius * 0.75, d.radius * 0.36)
+            .fill({ color: 0x0f172a, alpha: alpha * 0.55 });
+          for (let ray = 0; ray < 5; ray++) {
+            const ang = d.seed + ray * 1.26;
+            const len = d.radius * (0.65 + (ray % 2) * 0.35);
+            decalGfx
+              .moveTo(scrD.x, scrD.y)
+              .lineTo(scrD.x + Math.cos(ang) * len, scrD.y + Math.sin(ang) * len * 0.5)
+              .stroke({ color: ray % 2 === 0 ? 0xbae6fd : 0xc4b5fd, width: 1.1, alpha: alpha * 0.8 });
+          }
+          continue;
+        }
+
         const outerCol = d.kind === 'ichor' ? 0x244225 : d.kind === 'ash' ? 0x8ca4ba : 0x260808;
         const innerCol = d.kind === 'ichor' ? 0x162b17 : d.kind === 'ash' ? 0x5b6f82 : 0x170505;
         // Scatter irregular dark splatter flecks instead of a uniform oval puddle
@@ -6035,7 +6253,7 @@ export class IsoSceneView {
               dropR,
               dropR * 0.52
             )
-            .fill({ color: k % 2 === 0 ? innerCol : outerCol, alpha: d.alpha * (k === 0 ? 0.72 : 0.62) });
+            .fill({ color: k % 2 === 0 ? innerCol : outerCol, alpha: alpha * (k === 0 ? 0.72 : 0.62) });
         }
       }
     }
@@ -6103,6 +6321,11 @@ export class IsoSceneView {
       viewH * 0.5,
       {
         ...atmosExtras,
+        mistDensity: (atmosExtras.mistDensity ?? 0.035) + this.cachedBiomeProfile.mistBonus,
+        gradeTint: this.cachedBiomeProfile.gradeTint,
+        mistTint: this.cachedBiomeProfile.mistTint,
+        saturation: this.cachedBiomeProfile.saturation,
+        contrast: this.cachedBiomeProfile.contrast,
         playerScreenX: playerCanvasX,
         playerScreenY: playerCanvasY,
         nightFogStrength
@@ -6124,7 +6347,7 @@ export class IsoSceneView {
     const minLocalY = (-this.cameraOffsetY - cullPad) / Math.max(0.25, this.zoom);
     const maxLocalY = (viewH - this.cameraOffsetY + cullPad) / Math.max(0.25, this.zoom);
 
-    // Subtle animated water ripples & daylight/moonlight reflections on abyss_water tiles (cached per map!)
+    // Animated water ripples, shoreline foam & warm light reflections on abyss_water & sewer_water tiles (cached per map!)
     if (this.bufferMode === 'final_pbr' && !this.reducedMotion) {
       if (this.cachedAbyssWaterMapRef !== this.game.map || this.cachedAbyssWaterMapRev !== this.game.mapRevision) {
         this.cachedAbyssWaterMapRef = this.game.map;
@@ -6133,16 +6356,24 @@ export class IsoSceneView {
         for (let ty = 0; ty < mapH; ty++) {
           const row = this.game.map.tiles[ty];
           for (let tx = 0; tx < mapW; tx++) {
-            if (row[tx]?.terrain === 'abyss_water') {
-              this.cachedAbyssWaterTiles.push({ x: tx, y: ty, z: row[tx].z });
+            const terrain = row[tx]?.terrain;
+            if (terrain === 'abyss_water' || terrain === 'sewer_water') {
+              let shoreMask = 0;
+              if (ty > 0 && !isAnimatedWaterTerrain(this.game.map.tiles[ty - 1]?.[tx]?.terrain)) shoreMask |= 1;
+              if (tx < mapW - 1 && !isAnimatedWaterTerrain(row[tx + 1]?.terrain)) shoreMask |= 2;
+              if (ty < mapH - 1 && !isAnimatedWaterTerrain(this.game.map.tiles[ty + 1]?.[tx]?.terrain)) shoreMask |= 4;
+              if (tx > 0 && !isAnimatedWaterTerrain(row[tx - 1]?.terrain)) shoreMask |= 8;
+              this.cachedAbyssWaterTiles.push({ x: tx, y: ty, z: row[tx].z, kind: terrain, shoreMask });
             }
           }
         }
       }
       if (this.cachedAbyssWaterTiles.length > 0) {
         const waterGfx = this.groundShadowsGraphics;
-        const shimmerCol = this.game.ambientLightIntensity >= 0.48 ? 0xe0f2fe : 0x93c5fd;
+        const seaShimmerCol = this.game.ambientLightIntensity >= 0.48 ? 0xe0f2fe : 0x93c5fd;
+        const sewerShimmerCol = this.game.ambientLightIntensity >= 0.48 ? 0x6ee7b7 : 0x34d399;
         const tWater = this.elapsedSeconds;
+        const reflectionLights = screenLights.slice(0, 6);
         for (const wt of this.cachedAbyssWaterTiles) {
           const rotW = toRotatedContinuous(wt.x + 0.5, wt.y + 0.5, mapW, mapH, this.rotation);
           const scrW = gridToScreen(rotW.rx, rotW.ry, wt.z);
@@ -6154,11 +6385,14 @@ export class IsoSceneView {
           ) {
             continue;
           }
+          const isSewer = wt.kind === 'sewer_water';
+          const shimmerCol = isSewer ? sewerShimmerCol : seaShimmerCol;
+          const speed = isSewer ? 0.85 : 1.45;
           const phase = wt.x * 1.37 + wt.y * 2.13;
-          const wave1 = Math.sin(tWater * 1.45 + phase);
-          const wave2 = Math.cos(tWater * 1.15 + phase * 1.6);
-          const a1 = 0.08 + 0.08 * (wave1 * 0.5 + 0.5);
-          const a2 = 0.06 + 0.06 * (wave2 * 0.5 + 0.5);
+          const wave1 = Math.sin(tWater * speed + phase);
+          const wave2 = Math.cos(tWater * (speed * 0.78) + phase * 1.6);
+          const a1 = (isSewer ? 0.06 : 0.08) + (isSewer ? 0.05 : 0.08) * (wave1 * 0.5 + 0.5);
+          const a2 = (isSewer ? 0.05 : 0.06) + (isSewer ? 0.04 : 0.06) * (wave2 * 0.5 + 0.5);
           waterGfx
             .moveTo(scrW.x - 10 + wave1 * 4, scrW.y - 3)
             .lineTo(scrW.x + 6 + wave1 * 4, scrW.y - 3)
@@ -6166,6 +6400,56 @@ export class IsoSceneView {
             .moveTo(scrW.x - 6 - wave2 * 3.5, scrW.y + 4)
             .lineTo(scrW.x + 8 - wave2 * 3.5, scrW.y + 4)
             .stroke({ color: shimmerCol, width: 1.0, alpha: a2 });
+
+          // Lapping shoreline foam along land-bordering water edges (Jarnowo harbor, rivers, canals)
+          if (wt.shoreMask !== 0) {
+            const foamAlpha = (isSewer ? 0.12 : 0.22) * (0.55 + 0.45 * Math.sin(tWater * 1.8 + phase));
+            const foamCol = isSewer ? 0xa7f3d0 : 0xf0f9ff;
+            const sway = Math.sin(tWater * 1.6 + phase) * 2.0;
+            if (wt.shoreMask & 1) {
+              waterGfx
+                .moveTo(scrW.x - 2 + sway, scrW.y - 13)
+                .lineTo(scrW.x + 14 + sway, scrW.y - 5)
+                .stroke({ color: foamCol, width: 1.3, alpha: foamAlpha });
+            }
+            if (wt.shoreMask & 2) {
+              waterGfx
+                .moveTo(scrW.x + 14 - sway, scrW.y - 2)
+                .lineTo(scrW.x + 2 - sway, scrW.y + 11)
+                .stroke({ color: foamCol, width: 1.3, alpha: foamAlpha });
+            }
+            if (wt.shoreMask & 4) {
+              waterGfx
+                .moveTo(scrW.x - 14 + sway, scrW.y + 4)
+                .lineTo(scrW.x - 2 + sway, scrW.y + 12)
+                .stroke({ color: foamCol, width: 1.3, alpha: foamAlpha });
+            }
+            if (wt.shoreMask & 8) {
+              waterGfx
+                .moveTo(scrW.x - 14 - sway, scrW.y - 4)
+                .lineTo(scrW.x - 2 - sway, scrW.y - 12)
+                .stroke({ color: foamCol, width: 1.3, alpha: foamAlpha });
+            }
+          }
+
+          // Warm torch/lantern light reflection glint on nearby water tiles
+          for (const l of reflectionLights) {
+            if (l.intensity <= 0.15) continue;
+            const dx = l.screenX - scrW.x;
+            const dy = l.screenY - scrW.y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq > 26000) continue;
+            const falloff = Math.max(0, 1 - distSq / 26000);
+            const rCol =
+              (Math.min(255, Math.round(l.r * 255)) << 16) |
+              (Math.min(255, Math.round(l.g * 255)) << 8) |
+              Math.min(255, Math.round(l.b * 255));
+            waterGfx
+              .moveTo(scrW.x - 7 + wave2 * 3, scrW.y + 1)
+              .lineTo(scrW.x + 7 + wave2 * 3, scrW.y + 1)
+              .stroke({ color: rCol, width: 1.5, alpha: Math.min(0.32, falloff * l.intensity * 0.24) });
+            break;
+          }
         }
       }
     }

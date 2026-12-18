@@ -150,6 +150,10 @@ uniform float uLightningFlash;
 uniform float uLightningWarm;
 uniform vec2 uPlayerScreenPos;
 uniform float uNightFogStrength;
+uniform vec3 uGradeTint;
+uniform vec3 uMistTint;
+uniform float uSaturation;
+uniform float uContrast;
 uniform vec4 uLight0PosRad;
 uniform vec4 uLight0ColInt;
 uniform vec4 uLight1PosRad;
@@ -292,10 +296,10 @@ void main(void) {
     // Energy-conserving soft-knee compression so overlapping lights never blind or wash out textures
     dynamicLights = dynamicLights / (vec3(1.0) + dynamicLights * 0.95);
 
-    // Subtle drifting woodland / swamp mist (density driven by weather & biome)
+    // Subtle drifting woodland / swamp / biome mist (density & tint driven by weather & biome)
     float mist = fbmMist(worldCoord * 0.0035 + vec2(uTime * 0.03, -uTime * 0.015));
     float mistMask = smoothstep(0.46, 0.82, mist) * max(0.02, uMistDensity);
-    vec3 mistCol = (vec3(0.14, 0.18, 0.24) + dynamicLights * 0.24) * mistMask;
+    vec3 mistCol = (uMistTint + dynamicLights * 0.24) * mistMask;
 
     // Subtle diagonal sunlight shafts (god-rays) during dawn & clear daylight outdoors
     vec3 godRayCol = vec3(0.0);
@@ -318,9 +322,11 @@ void main(void) {
 
     // ACES Filmic tonemapping for lush, rich dark-fantasy contrast & deep velvet blacks
     vec3 graded = acesFilmic(rawColor * 1.08);
-    // Subtle painterly vibrancy lift without oversaturating
+    // Subtle per-biome filmic color grading (tint, saturation, contrast) keeping painterly art readable
+    graded = clamp(graded * uGradeTint, 0.0, 1.0);
     float luma = dot(graded, vec3(0.299, 0.587, 0.114));
-    graded = mix(vec3(luma), graded, 1.06);
+    graded = mix(vec3(luma), graded, uSaturation);
+    graded = clamp((graded - vec3(0.5)) * uContrast + vec3(0.5), 0.0, 1.0);
 
     // Nocturnal Fog of War starting ~3.8 isometric tiles away from the hero
     if (uNightFogStrength > 0.001) {
@@ -368,6 +374,10 @@ export function createAtmosphericPostFilter(): Filter | null {
           uLightningWarm: { value: 0.0, type: 'f32' },
           uPlayerScreenPos: { value: [640, 360], type: 'vec2<f32>' },
           uNightFogStrength: { value: 0.0, type: 'f32' },
+          uGradeTint: { value: [1.0, 1.0, 1.0], type: 'vec3<f32>' },
+          uMistTint: { value: [0.14, 0.18, 0.24], type: 'vec3<f32>' },
+          uSaturation: { value: 1.06, type: 'f32' },
+          uContrast: { value: 1.0, type: 'f32' },
           uLight0PosRad: { value: [0, 0, 42, 0], type: 'vec4<f32>' },
           uLight0ColInt: { value: [1, 0.65, 0.25, 0], type: 'vec4<f32>' },
           uLight1PosRad: { value: [0, 0, 42, 0], type: 'vec4<f32>' },
@@ -402,6 +412,142 @@ export function createAtmosphericPostFilter(): Filter | null {
 
 const MAX_POST_LIGHTS = 12;
 
+export type BiomeAtmosphereKind =
+  | 'woodland'
+  | 'astral_glass'
+  | 'war_front'
+  | 'capital_stone'
+  | 'sea_harbor'
+  | 'void_vortex'
+  | 'dungeon';
+
+export interface BiomeColorGrade {
+  kind: BiomeAtmosphereKind;
+  gradeTint: readonly [number, number, number];
+  mistTint: readonly [number, number, number];
+  saturation: number;
+  contrast: number;
+  mistBonus: number;
+}
+
+export const BIOME_COLOR_GRADES: Readonly<Record<BiomeAtmosphereKind, BiomeColorGrade>> = {
+  woodland: {
+    kind: 'woodland',
+    gradeTint: [1.0, 1.0, 0.99],
+    mistTint: [0.14, 0.18, 0.24],
+    saturation: 1.06,
+    contrast: 1.0,
+    mistBonus: 0.0
+  },
+  astral_glass: {
+    kind: 'astral_glass',
+    gradeTint: [0.95, 1.01, 1.06],
+    mistTint: [0.14, 0.22, 0.3],
+    saturation: 1.07,
+    contrast: 1.03,
+    mistBonus: 0.012
+  },
+  war_front: {
+    kind: 'war_front',
+    gradeTint: [1.04, 0.99, 0.93],
+    mistTint: [0.22, 0.19, 0.16],
+    saturation: 0.95,
+    contrast: 1.04,
+    mistBonus: 0.018
+  },
+  capital_stone: {
+    kind: 'capital_stone',
+    gradeTint: [0.98, 0.99, 1.02],
+    mistTint: [0.15, 0.18, 0.21],
+    saturation: 1.01,
+    contrast: 1.02,
+    mistBonus: 0.008
+  },
+  sea_harbor: {
+    kind: 'sea_harbor',
+    gradeTint: [0.96, 1.0, 1.05],
+    mistTint: [0.14, 0.2, 0.28],
+    saturation: 1.04,
+    contrast: 1.01,
+    mistBonus: 0.016
+  },
+  void_vortex: {
+    kind: 'void_vortex',
+    gradeTint: [0.97, 0.95, 1.07],
+    mistTint: [0.18, 0.14, 0.28],
+    saturation: 1.09,
+    contrast: 1.05,
+    mistBonus: 0.018
+  },
+  dungeon: {
+    kind: 'dungeon',
+    gradeTint: [0.97, 0.98, 1.02],
+    mistTint: [0.12, 0.15, 0.2],
+    saturation: 1.02,
+    contrast: 1.03,
+    mistBonus: 0.006
+  }
+};
+
+/**
+ * Classifies a map's dominant visual biome from its tile distribution (with optional name hints)
+ * to drive subtle filmic GLSL color grading and biome ambient particles across Acts I–VI.
+ */
+export function resolveBiomeAtmosphereProfile(map: {
+  id?: string;
+  name?: string;
+  width: number;
+  height: number;
+  tiles: { terrain: string }[][];
+}): BiomeColorGrade {
+  let blackGlass = 0;
+  let astral = 0;
+  let warFront = 0;
+  let capital = 0;
+  let coastal = 0;
+  let dungeon = 0;
+  let total = 0;
+
+  for (let y = 0; y < map.height; y++) {
+    const row = map.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < map.width; x++) {
+      const t = row[x]?.terrain;
+      if (!t) continue;
+      total += 1;
+      if (t === 'black_glass' || t === 'arcane_inlay') blackGlass += 1;
+      else if (t === 'ash_glass' || t === 'crater_metal') astral += 1;
+      else if (t === 'war_mud' || t === 'scorched_earth') warFront += 1;
+      else if (t === 'capital_cobble' || t === 'sewer_water') capital += 1;
+      else if (t === 'coastal_sand') coastal += 1;
+      else if (t === 'dungeon_stone' || t === 'sanctum_marble') dungeon += 1;
+    }
+  }
+
+  if (total === 0) return BIOME_COLOR_GRADES.woodland;
+  const idAndName = `${map.id ?? ''} ${map.name ?? ''}`.toLowerCase();
+
+  if (blackGlass / total >= 0.12 || /wir|czarnego_szkla|lysa_skala/.test(idAndName)) {
+    return BIOME_COLOR_GRADES.void_vortex;
+  }
+  if (astral / total >= 0.12) {
+    return BIOME_COLOR_GRADES.astral_glass;
+  }
+  if (warFront / total >= 0.12) {
+    return BIOME_COLOR_GRADES.war_front;
+  }
+  if (coastal / total >= 0.12) {
+    return BIOME_COLOR_GRADES.sea_harbor;
+  }
+  if (capital / total >= 0.12) {
+    return BIOME_COLOR_GRADES.capital_stone;
+  }
+  if (dungeon / total >= 0.55) {
+    return BIOME_COLOR_GRADES.dungeon;
+  }
+  return BIOME_COLOR_GRADES.woodland;
+}
+
 export interface AtmosphericUniformExtras {
   mistDensity?: number;
   cloudShadowStrength?: number;
@@ -411,6 +557,10 @@ export interface AtmosphericUniformExtras {
   playerScreenX?: number;
   playerScreenY?: number;
   nightFogStrength?: number;
+  gradeTint?: readonly [number, number, number];
+  mistTint?: readonly [number, number, number];
+  saturation?: number;
+  contrast?: number;
 }
 
 export function updateAtmosphericFilterUniforms(
@@ -454,6 +604,24 @@ export function updateAtmosphericFilterUniforms(
     group.uPlayerScreenPos[1] = py;
   }
   group.uNightFogStrength = extras?.nightFogStrength ?? 0.0;
+  const gt = extras?.gradeTint ?? [1.0, 1.0, 1.0];
+  if (!group.uGradeTint) {
+    group.uGradeTint = [gt[0], gt[1], gt[2]];
+  } else {
+    group.uGradeTint[0] = gt[0];
+    group.uGradeTint[1] = gt[1];
+    group.uGradeTint[2] = gt[2];
+  }
+  const mt = extras?.mistTint ?? [0.14, 0.18, 0.24];
+  if (!group.uMistTint) {
+    group.uMistTint = [mt[0], mt[1], mt[2]];
+  } else {
+    group.uMistTint[0] = mt[0];
+    group.uMistTint[1] = mt[1];
+    group.uMistTint[2] = mt[2];
+  }
+  group.uSaturation = extras?.saturation ?? 1.06;
+  group.uContrast = extras?.contrast ?? 1.0;
 
   const selectedLights: ScreenSpacePointLight[] =
     lights.length <= MAX_POST_LIGHTS
