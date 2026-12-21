@@ -1538,6 +1538,7 @@ export class IsoSceneView {
   private unsubscribeCombatSwing: (() => void) | null = null;
   private isDestroyed = false;
   private lastRenderedMapId = '';
+  private lastRenderedSceneNonce = -1;
   private cachedFloorTintKey = '';
   private cachedFloorStaticTintEntries: Array<{ sprite: Sprite; worldX: number; worldY: number }> = [];
   private lastCursorKey = '';
@@ -1872,6 +1873,7 @@ export class IsoSceneView {
         }
 
         const prevMapId = this.game.map.id;
+        const prevSceneNonce = this.game.sceneLoadNonce;
         const prevTopLog = this.game.logs[0];
         const prevTopCombatLog = this.game.combatLogs[0];
         const prevTurnActorId = this.game.combatState.activeTurnActorId;
@@ -1887,9 +1889,8 @@ export class IsoSceneView {
         // 1. Update game simulation first so render uses fresh actor positions
         this.game.update(dt);
 
-        if (this.game.map.id !== prevMapId) {
-          this.evictOffMap3DSpriteSheets();
-          this.clearTransientSceneVfx();
+        if (this.game.map.id !== prevMapId || this.game.sceneLoadNonce !== prevSceneNonce) {
+          this.prepareForMapTransition();
           this.centerCameraOnPlayer();
           this.onUiStateChange?.();
         } else if (
@@ -2973,6 +2974,33 @@ export class IsoSceneView {
   }
 
   /**
+   * Synchronizes map-transition cleanup (off-map 3D sheet eviction & transient VFX reset)
+   * BEFORE Stage-1 preloading starts, preventing renderFrame() from bumping spriteSheet3DLoadEpoch
+   * mid-preload and discarding freshly loaded 3D clips.
+   */
+  public prepareForMapTransition(): void {
+    const mapChanged =
+      this.game.map.id !== this.lastRenderedMapId ||
+      this.game.sceneLoadNonce !== this.lastRenderedSceneNonce;
+    if (!mapChanged) return;
+    if (this.lastRenderedMapId !== '') {
+      this.evictOffMap3DSpriteSheets();
+      this.clearTransientSceneVfx();
+    }
+    this.lastRenderedMapId = this.game.map.id;
+    this.lastRenderedSceneNonce = this.game.sceneLoadNonce;
+  }
+
+  private touchSpriteSheet3DCache(cacheKey: string) {
+    const entry = this.spriteSheet3DClipCache.get(cacheKey);
+    if (!entry) return undefined;
+    // Promote to MRU (end of Map iteration order) so active hero/NPC clips are never evicted first
+    this.spriteSheet3DClipCache.delete(cacheKey);
+    this.spriteSheet3DClipCache.set(cacheKey, entry);
+    return entry;
+  }
+
+  /**
    * Stage 1 (curtain blocking): preloads essential Idle + Walk 3D clips for the current map
    * with a safety timeout and real progress callback so actors never pop in when the curtain lifts.
    */
@@ -2980,6 +3008,7 @@ export class IsoSceneView {
     timeoutMs?: number;
     onProgress?: (loaded: number, total: number) => void;
   }): Promise<{ loaded: number; total: number; timedOut: boolean }> {
+    this.prepareForMapTransition();
     const plan = this.buildCurrentMap3DPreloadPlan();
     const total = plan.essential.length;
     if (total === 0 || typeof Image === 'undefined') {
@@ -3188,9 +3217,38 @@ export class IsoSceneView {
               albedoBase.destroy(true);
               return;
             }
-            normalBase = Texture.from(normalImg);
+            let normalSource: HTMLImageElement | ImageBitmap = normalImg;
+            let normalScaleRatio = 1.0;
+            if (scaleRatio < 1.0 && typeof createImageBitmap === 'function') {
+              const nw = normalImg.naturalWidth || 0;
+              const nh = normalImg.naturalHeight || 0;
+              if (nw > 0 && nh > 0) {
+                try {
+                  normalSource = await createImageBitmap(normalImg, {
+                    resizeWidth: Math.max(64, Math.round(nw * scaleRatio)),
+                    resizeHeight: Math.max(64, Math.round(nh * scaleRatio)),
+                    resizeQuality: 'high'
+                  });
+                  normalScaleRatio = scaleRatio;
+                } catch {
+                  normalSource = normalImg;
+                  normalScaleRatio = 1.0;
+                }
+              }
+            }
+            if (this.isDestroyed || loadEpoch !== this.spriteSheet3DLoadEpoch) {
+              if (typeof ImageBitmap !== 'undefined' && normalSource instanceof ImageBitmap) {
+                normalSource.close();
+              }
+              for (const dir of albedoFrames) {
+                for (const t of dir) t.destroy(false);
+              }
+              albedoBase.destroy(true);
+              return;
+            }
+            normalBase = Texture.from(normalSource);
             uploadToGpu(normalBase);
-            normalFrames = sliceSheet(normalBase, 1.0);
+            normalFrames = sliceSheet(normalBase, normalScaleRatio);
           } catch {
             // Optional normal map failed; albedo still renders cleanly
           }
@@ -3202,25 +3260,40 @@ export class IsoSceneView {
           normalFrames,
           texDownscale: scaleRatio
         });
-        // Enforce hard LRU VRAM budget
+        // Enforce hard LRU VRAM budget (protecting active player hero clips from eviction)
         const maxBudget = this.getMax3DSpriteSheetBudget();
-        while (this.spriteSheet3DClipCache.size > maxBudget) {
-          const oldestKey = this.spriteSheet3DClipCache.keys().next().value;
-          if (!oldestKey || oldestKey === cacheKey) break;
-          const oldEntry = this.spriteSheet3DClipCache.get(oldestKey);
-          if (oldEntry) {
-            for (const dir of oldEntry.albedoFrames) {
-              for (const t of dir) t.destroy(false);
+        if (this.spriteSheet3DClipCache.size > maxBudget) {
+          const protectedKeys = new Set<string>([cacheKey]);
+          const playerSpec = resolveCustomActorSprite({
+            id: this.game.player.id,
+            name: this.game.player.recipe?.name,
+            title: this.game.player.recipe?.title,
+            isPlayer: true,
+            mainHand: this.game.player.recipe?.equipment?.mainHand ?? undefined
+          });
+          if (playerSpec?.spriteSheet3D) {
+            for (const c of Object.values(playerSpec.spriteSheet3D.clips)) {
+              if (c) protectedKeys.add(c.albedoUrl);
             }
-            oldEntry.albedoBase.destroy(true);
-            if (oldEntry.normalFrames) {
-              for (const dir of oldEntry.normalFrames) {
+          }
+          for (const candidateKey of Array.from(this.spriteSheet3DClipCache.keys())) {
+            if (this.spriteSheet3DClipCache.size <= maxBudget) break;
+            if (protectedKeys.has(candidateKey)) continue;
+            const oldEntry = this.spriteSheet3DClipCache.get(candidateKey);
+            if (oldEntry) {
+              for (const dir of oldEntry.albedoFrames) {
                 for (const t of dir) t.destroy(false);
               }
+              oldEntry.albedoBase.destroy(true);
+              if (oldEntry.normalFrames) {
+                for (const dir of oldEntry.normalFrames) {
+                  for (const t of dir) t.destroy(false);
+                }
+              }
+              oldEntry.normalBase?.destroy(true);
             }
-            oldEntry.normalBase?.destroy(true);
+            this.spriteSheet3DClipCache.delete(candidateKey);
           }
-          this.spriteSheet3DClipCache.delete(oldestKey);
         }
       })
       .catch(() => {
@@ -3342,7 +3415,7 @@ export class IsoSceneView {
       }
 
       if (clip) {
-        const loadedClip = this.spriteSheet3DClipCache.get(clip.albedoUrl);
+        const loadedClip = this.touchSpriteSheet3DCache(clip.albedoUrl);
         if (loadedClip && loadedClip.albedoFrames.length > 0) {
           const smoothVisDir =
             desiredRole !== 'death' && !this.reducedMotion
@@ -3648,6 +3721,20 @@ export class IsoSceneView {
       });
       if (spec?.spriteSheet3D) {
         for (const c of Object.values(spec.spriteSheet3D.clips)) {
+          if (c) keepUrls.add(c.albedoUrl);
+        }
+      }
+    }
+    const crowSpec = getAmbientCrow3DSpec();
+    if (crowSpec) {
+      for (const c of Object.values(crowSpec.clips)) {
+        if (c) keepUrls.add(c.albedoUrl);
+      }
+    }
+    for (const faunaKind of ['deer', 'chicken', 'rat'] as const) {
+      const fSpec = getAmbientFauna3DSpec(faunaKind);
+      if (fSpec) {
+        for (const c of Object.values(fSpec.clips)) {
           if (c) keepUrls.add(c.albedoUrl);
         }
       }
@@ -4028,8 +4115,8 @@ export class IsoSceneView {
       let bestProp: { id: string; score: number } | null = null;
       for (const prop of this.game.map.props) {
         if (!prop.interactive) continue;
-        const cx = prop.x + (prop.sizeX - 1) * 0.5;
-        const cy = prop.y + (prop.sizeY - 1) * 0.5;
+        const cx = prop.x + prop.sizeX * 0.5;
+        const cy = prop.y + prop.sizeY * 0.5;
         const pt = toCanvasPoint(cx, cy, prop.z);
         const dx = (tapX - pt.x) / propHitRadiusX;
         const dy = (tapY - (pt.y - 14 * this.zoom)) / propHitRadiusY;
@@ -6873,13 +6960,12 @@ export class IsoSceneView {
     const waterCausticsGfx = this.bufferMode === 'final_pbr' ? this.displayPool.graphics() : null;
     let hasWaterCaustics = false;
 
-    // Detect map switches initiated outside game.update(dt) (e.g. loadCustomScene)
-    if (this.game.map.id !== this.lastRenderedMapId) {
-      if (this.lastRenderedMapId !== '') {
-        this.evictOffMap3DSpriteSheets();
-        this.clearTransientSceneVfx();
-      }
-      this.lastRenderedMapId = this.game.map.id;
+    // Detect map switches or same-ID scene reloads initiated outside game.update(dt) (e.g. loadCustomScene)
+    if (
+      this.game.map.id !== this.lastRenderedMapId ||
+      this.game.sceneLoadNonce !== this.lastRenderedSceneNonce
+    ) {
+      this.prepareForMapTransition();
     }
 
     // Cache static floor tiles/transitions/micro-foliage across frames in final_pbr mode
@@ -6894,7 +6980,10 @@ export class IsoSceneView {
       : '';
     const floorTintKey = canCacheStaticFloor ? `${uniformFloorAmbientTint}:${fovSig}` : '';
 
-    const needsStaticRebuild = !canCacheStaticFloor || floorStaticKey !== this.cachedFloorStaticKey;
+    const needsStaticRebuild =
+      !canCacheStaticFloor ||
+      floorStaticKey !== this.cachedFloorStaticKey ||
+      (!usePerPixelFloorLighting && floorTintKey !== this.cachedFloorTintKey);
     if (needsStaticRebuild) {
       const prevStaticChildren = this.floorStaticLayer.removeChildren();
       for (const child of prevStaticChildren) {
@@ -7067,7 +7156,11 @@ export class IsoSceneView {
           }
         }
       }
-    } else if (canCacheStaticFloor && floorTintKey !== this.cachedFloorTintKey) {
+    } else if (
+      canCacheStaticFloor &&
+      usePerPixelFloorLighting &&
+      floorTintKey !== this.cachedFloorTintKey
+    ) {
       // Fast in-place tint update on FOV / ambient change without rebuilding sprites
       this.cachedFloorTintKey = floorTintKey;
       for (let i = 0; i < this.cachedFloorStaticTintEntries.length; i++) {
@@ -8554,6 +8647,30 @@ export class IsoSceneView {
               groundScrX += offX;
               groundScrY += offY;
             }
+            // Subtle fear tremble when afflicted by 'strach' (also for native 3D actors)
+            const statuses3D = this.getActorStatuses?.(actor.id);
+            if (statuses3D && statuses3D.includes('strach')) {
+              actorScrX += computeFearTrembleOffset(
+                actor.id,
+                this.elapsedSeconds,
+                this.reducedMotion
+              );
+            }
+            // Dodge sidestep + afterimage ghost (also for native 3D actors)
+            const dodgeState3D = this.dodgeTimers.get(actor.id);
+            if (dodgeState3D) {
+              const dodgeOff = computeDodgeGhostOffset(
+                dodgeState3D.life / Math.max(0.01, dodgeState3D.maxLife),
+                dodgeState3D.dirX,
+                dodgeState3D.dirY,
+                this.reducedMotion
+              );
+              actorScrX += dodgeOff.offsetX;
+              actorScrY += dodgeOff.offsetY;
+              groundScrX += dodgeOff.offsetX;
+              groundScrY += dodgeOff.offsetY;
+              dodgeGhostAlpha = dodgeOff.ghostAlpha;
+            }
           } else {
             const isMoving = Boolean(actor.isMoving && actor.path && actor.path.length > 0);
             const isStealth = actor.id === this.game.player.id && this.game.isStealthActive;
@@ -9391,6 +9508,67 @@ export class IsoSceneView {
       });
     }
 
+    // Include living ambient fauna in the topological DAG so they depth-sort properly behind foreground props/actors
+    if (this.bufferMode !== 'depth_dag') {
+      for (let fi = 0; fi < this.ambientFauna.length; fi++) {
+        const f = this.ambientFauna[fi];
+        if (f.state === 'gone' || f.alpha <= 0.02) continue;
+        const fTileX = Math.max(0, Math.min(mapW - 1, Math.floor(f.x)));
+        const fTileY = Math.max(0, Math.min(mapH - 1, Math.floor(f.y)));
+        if (this.game.fogOfWarEnabled && this.game.fov.getVisibility(fTileX, fTileY) !== 'visible') {
+          continue;
+        }
+        const spec = getAmbientFauna3DSpec(f.kind);
+        if (!spec) continue;
+        const role: SpriteSheet3DClipRole =
+          f.state === 'flee'
+            ? 'run'
+            : f.state === 'walk'
+              ? 'walk'
+              : f.state === 'alert'
+                ? 'idle_fidget'
+                : 'idle';
+        const clip = spec.clips[role] ?? spec.clips.idle;
+        if (!clip) continue;
+        this.loadSpriteSheet3DClip(clip.albedoUrl, clip);
+        const loaded = this.touchSpriteSheet3DCache(clip.albedoUrl);
+        if (!loaded || loaded.albedoFrames.length === 0) continue;
+        const rotF = toRotatedContinuous(f.x, f.y, mapW, mapH, this.rotation);
+        const scrF = gridToScreen(rotF.rx, rotF.ry, f.z);
+        const bDir = mapIsoDirection8ToBlenderDir(((f.dir3D + this.rotation * 2) % 8) as Direction8);
+        const dirIdx = Math.max(0, clip.directions.indexOf(bDir));
+        const frames = loaded.albedoFrames[dirIdx] ?? loaded.albedoFrames[0];
+        if (!frames || frames.length === 0) continue;
+        const rawIdx = Math.floor(f.stateTimer * clip.fps);
+        const fIdx = clip.loop ? rawIdx % frames.length : Math.min(frames.length - 1, rawIdx);
+        const shadowRx =
+          f.kind === 'deer' ? 16 * f.scale : f.kind === 'chicken' ? 8 * f.scale : 7 * f.scale;
+        this.groundShadowsGraphics
+          .ellipse(scrF.x, scrF.y + 1, shadowRx, shadowRx * 0.42)
+          .fill({ color: 0x050608, alpha: 0.34 * f.alpha });
+        const dirAnchorY = spec.anchorYByDir?.[bDir] ?? spec.anchorY;
+        const invDownscale = 1 / (loaded.texDownscale || 1);
+        renderables.push({
+          id: `fauna_${fi}_${f.kind}`,
+          kind: 'actor',
+          rxMin: rotF.rx - 0.25,
+          rxMax: rotF.rx + 0.25,
+          ryMin: rotF.ry - 0.25,
+          ryMax: rotF.ry + 0.25,
+          zMin: f.z,
+          zMax: f.z + (f.kind === 'deer' ? 1.1 : 0.6),
+          render: () => {
+            const sp = this.displayPool.sprite(frames[fIdx]);
+            sp.anchor.set(spec.anchorX, dirAnchorY);
+            sp.position.set(scrF.x, scrF.y);
+            sp.scale.set(spec.frameScale * f.scale * invDownscale);
+            sp.alpha = f.alpha;
+            this.sortedObjectLayer.addChild(sp);
+          }
+        });
+      }
+    }
+
     const sortedNodes = sortEntitiesTopological(renderables);
     // Collect DAG order & screen positions of actors that trigger tall-prop occluding fade (hero + active combatant)
     this.frameOcclusionTargets = [];
@@ -9660,50 +9838,12 @@ export class IsoSceneView {
 
       // 4c. Render Perched / Spooked Fence Crows (auto-upgrades to 3D `kruk_ostrze` sprite sheet when available)
       const crow3DSpec = getAmbientCrow3DSpec();
-      for (const f of this.ambientFauna) {
-        if (f.state === 'gone' || f.alpha <= 0.02) continue;
-        const fTileX = Math.max(0, Math.min(mapW - 1, Math.floor(f.x)));
-        const fTileY = Math.max(0, Math.min(mapH - 1, Math.floor(f.y)));
-        if (this.game.fov.getVisibility(fTileX, fTileY) !== 'visible') continue;
-        const spec = getAmbientFauna3DSpec(f.kind);
-        if (!spec) continue;
-        const role: SpriteSheet3DClipRole =
-          f.state === 'flee'
-            ? 'run'
-            : f.state === 'walk'
-              ? 'walk'
-              : f.state === 'alert'
-                ? 'idle_fidget'
-                : 'idle';
-        const clip = spec.clips[role] ?? spec.clips.idle;
-        if (!clip) continue;
-        this.loadSpriteSheet3DClip(clip.albedoUrl, clip);
-        const loaded = this.spriteSheet3DClipCache.get(clip.albedoUrl);
-        if (!loaded || loaded.albedoFrames.length === 0) continue;
-        const rotF = toRotatedContinuous(f.x, f.y, mapW, mapH, this.rotation);
-        const scrF = gridToScreen(rotF.rx, rotF.ry, f.z);
-        const bDir = mapIsoDirection8ToBlenderDir(((f.dir3D + this.rotation * 2) % 8) as Direction8);
-        const dirIdx = Math.max(0, clip.directions.indexOf(bDir));
-        const frames = loaded.albedoFrames[dirIdx] ?? loaded.albedoFrames[0];
-        if (!frames || frames.length === 0) continue;
-        const rawIdx = Math.floor(f.stateTimer * clip.fps);
-        const fIdx = clip.loop ? rawIdx % frames.length : Math.min(frames.length - 1, rawIdx);
-        const shadowRx = f.kind === 'deer' ? 16 * f.scale : f.kind === 'chicken' ? 8 * f.scale : 7 * f.scale;
-        this.lightingOverlayGraphics
-          .ellipse(scrF.x, scrF.y + 1, shadowRx, shadowRx * 0.42)
-          .fill({ color: 0x050608, alpha: 0.34 * f.alpha });
-        const sp = this.displayPool.sprite(frames[fIdx]);
-        const dirAnchorY = spec.anchorYByDir?.[bDir] ?? spec.anchorY;
-        sp.anchor.set(spec.anchorX, dirAnchorY);
-        sp.position.set(scrF.x, scrF.y);
-        const invDownscale = 1 / (loaded.texDownscale || 1);
-        sp.scale.set(spec.frameScale * f.scale * invDownscale);
-        sp.alpha = f.alpha;
-        this.sortedObjectLayer.addChild(sp);
-      }
       for (const c of this.perchedCrows) {
         const cx = Math.max(0, Math.min(mapW - 1, Math.floor(c.x)));
         const cy = Math.max(0, Math.min(mapH - 1, Math.floor(c.y)));
+        if (this.game.fogOfWarEnabled && this.game.fov.getVisibility(cx, cy) !== 'visible') {
+          continue;
+        }
         const groundZ = this.game.map.tiles[cy]?.[cx]?.z ?? c.baseZ;
         const rotC = toRotatedContinuous(c.x, c.y, mapW, mapH, this.rotation);
         const scrShadow = gridToScreen(rotC.rx, rotC.ry, groundZ);
@@ -9720,7 +9860,7 @@ export class IsoSceneView {
           const clip = crow3DSpec.clips[role] ?? crow3DSpec.clips.idle;
           if (clip) {
             this.loadSpriteSheet3DClip(clip.albedoUrl, clip);
-            const loaded = this.spriteSheet3DClipCache.get(clip.albedoUrl);
+            const loaded = this.touchSpriteSheet3DCache(clip.albedoUrl);
             if (loaded && loaded.albedoFrames.length > 0) {
               const bDir = mapIsoDirection8ToBlenderDir(((c.dir3D + this.rotation * 2) % 8) as Direction8);
               const dirIdx = Math.max(0, clip.directions.indexOf(bDir));
@@ -9733,7 +9873,8 @@ export class IsoSceneView {
                 const sp = this.displayPool.sprite(frames[fIdx]);
                 sp.anchor.set(crow3DSpec.anchorX, crow3DSpec.anchorY);
                 sp.position.set(scrCrow.x, cyScr);
-                sp.scale.set(crow3DSpec.frameScale * c.scale);
+                const invDownscale = 1 / (loaded.texDownscale || 1);
+                sp.scale.set(crow3DSpec.frameScale * c.scale * invDownscale);
                 sp.alpha = flightFade;
                 this.sortedObjectLayer.addChild(sp);
                 rendered3D = true;

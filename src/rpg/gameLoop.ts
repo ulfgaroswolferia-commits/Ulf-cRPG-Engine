@@ -616,6 +616,7 @@ export class CrpgGameState {
   public ambientLightIntensity = 0.46;
   public activeWeather: WeatherMode = 'clear';
   public mapRevision = 1;
+  public sceneLoadNonce = 0;
 
   public bumpMapRevision(): void {
     this.mapRevision++;
@@ -900,6 +901,7 @@ export class CrpgGameState {
           : createSanctumWorldMap();
     this.fov = new FovGridState(this.map.width, this.map.height);
     this.bumpMapRevision();
+    this.sceneLoadNonce += 1;
     this.resetRuntimeStateForCustomMap();
 
     const startX = mapId === 'forest_clearing' ? 15 : mapId === 'slavic_village' ? 22 : 4;
@@ -2119,6 +2121,10 @@ export class CrpgGameState {
       }
     }
 
+    if (this.player && this.player.id !== ignoreActorId && this.player.tileX === x && this.player.tileY === y) {
+      return false;
+    }
+
     for (const npc of this.npcs) {
       if (npc.combat && !npc.combat.isAlive) continue;
       if (npc.id !== ignoreActorId && npc.tileX === x && npc.tileY === y) {
@@ -3106,6 +3112,24 @@ export class CrpgGameState {
     }
   }
 
+  protected clearCombatRuntimeOnVictory(): void {
+    this.isSequentialEnemyTurnActive = false;
+    this.pendingEnemyCombatTurnIds = [];
+    this.pendingCombatImpacts.length = 0;
+    this.combatAnimLockTimer = 0;
+    this.combatState.active = false;
+    this.combatState.activeTurnActorId = null;
+    this.combatState.selectedTargetId = null;
+    if (this.player.combat) {
+      this.player.combat.ap = this.player.combat.maxAp;
+      this.player.combat.mana = this.player.combat.maxMana ?? this.player.combat.mana ?? 90;
+      this.player.combat.defending = false;
+      this.player.combat.dazedHeadTurns = 0;
+      this.player.combat.crippledLegsTurns = 0;
+    }
+    this.progression.activeCooldowns = {};
+  }
+
   public activatePlayerDefendStance(): boolean {
     if (!this.combatState.active || this.combatState.activeTurnActorId !== this.player.id) {
       return false;
@@ -3786,7 +3810,12 @@ export class CrpgGameState {
     this.player.pendingDialogueActorId = null;
     this.player.pendingAttackTargetId = null;
 
-    if (this.combatState.active && this.combatState.activeTurnActorId !== this.player.id) {
+    if (
+      this.combatState.active &&
+      (this.combatState.activeTurnActorId !== this.player.id ||
+        this.isCombatAnimationLocked() ||
+        this.isSequentialEnemyTurnActive)
+    ) {
       this.addLog('⏳ Poczekaj na swoją turę!');
       return false;
     }
@@ -3921,6 +3950,21 @@ export class CrpgGameState {
         Math.hypot(a.x - this.player.tileX, a.y - this.player.tileY) -
         Math.hypot(b.x - this.player.tileX, b.y - this.player.tileY)
     );
+    for (const candidate of candidates) {
+      const path = findPathAStar3D(
+        {
+          width: this.map.width,
+          height: this.map.height,
+          isWalkable: (x, y) => this.isTileWalkable(x, y, this.player.id),
+          getElevation: (x, y) => this.map.tiles[y][x].z
+        },
+        { x: this.player.tileX, y: this.player.tileY },
+        candidate
+      );
+      if (path.length > 1) {
+        return candidate;
+      }
+    }
     return candidates[0];
   }
 

@@ -74,11 +74,18 @@ export function hasLineOfSight(
       return false;
     }
     const e2 = 2 * err;
-    if (e2 > -dy) {
+    const stepX = e2 > -dy;
+    const stepY = e2 < dx;
+    if (stepX && stepY) {
+      if (isOpaque(cx + sx, cy) && isOpaque(cx, cy + sy)) {
+        return false;
+      }
+    }
+    if (stepX) {
       err -= dy;
       cx += sx;
     }
-    if (e2 < dx) {
+    if (stepY) {
       err += dx;
       cy += sy;
     }
