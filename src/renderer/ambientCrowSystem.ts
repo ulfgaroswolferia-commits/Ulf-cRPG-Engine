@@ -169,7 +169,7 @@ export function spawnPerchedCrowsForMap(
 
 function vectorToDir3D(vx: number, vy: number): number {
   const angle = Math.atan2(vy, vx);
-  const octant = Math.round((angle / (Math.PI / 4)) + 8) % 8;
+  const octant = (((Math.round(angle / (Math.PI / 4)) + 2) % 8) + 8) % 8;
   return octant;
 }
 

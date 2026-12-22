@@ -2466,12 +2466,13 @@ export class HudOverlay {
     `;
 
     const isMuted = CombatAudioEngine.getInstance().getMuted();
+    const muteHotkeyHint = this.options.disableMuteHotkey ? '' : ' [M]';
     const audioBtnHtml = `
       <button
         type="button"
         class="discrete-audio-btn ${isMuted ? 'muted' : ''}"
         data-action="toggle-audio"
-        title="${isMuted ? 'Włącz dźwięk [M]' : 'Wycisz dźwięk [M]'}"
+        title="${isMuted ? 'Włącz dźwięk' : 'Wycisz dźwięk'}${muteHotkeyHint}"
       >
         ${isMuted ? '🔇' : '🔊'}
       </button>
