@@ -107,6 +107,7 @@ export interface HudOverlayOptions {
   onOpenSaveKey?: () => void;
   onNewGame?: () => void;
   onToggleAudio?: (muted: boolean) => void;
+  onStealthToggled?: (active: boolean) => void;
   onEscapeNoModal?: () => void;
   /** Returns true when a host-app modal overlay is open and engine hotkeys must yield. */
   isExternalModalOpen?: () => boolean;
@@ -389,6 +390,7 @@ export class HudOverlay {
       e.key?.toLowerCase() === 'c'
     ) {
       this.game.toggleStealth();
+      this.options.onStealthToggled?.(this.game.isStealthActive);
       this.render();
     } else if (
       !this.options.disableMuteHotkey &&
