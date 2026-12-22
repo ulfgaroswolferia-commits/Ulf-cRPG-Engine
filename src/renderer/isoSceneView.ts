@@ -1741,6 +1741,7 @@ export class IsoSceneView {
 
   public async mount(containerEl: HTMLElement): Promise<void> {
     await preloadGlionoxForestAssets();
+    if (this.isDestroyed) return;
     this.clearCachedTextures();
     clearTerrainTransitionCache();
 
@@ -1763,6 +1764,7 @@ export class IsoSceneView {
         autoDensity: true
       });
     }
+    if (this.isDestroyed) return;
 
     containerEl.innerHTML = '';
     containerEl.appendChild(this.app.canvas);
@@ -3859,6 +3861,12 @@ export class IsoSceneView {
     this.propReactions.clear();
     this.propOcclusionAlpha.clear();
     this.combatFocusActorId = null;
+    this.dialogueFocusActorId = null;
+    this.preDialogueZoom = null;
+    this.combatZoomPunchBase = null;
+    this.combatZoomPunchRestoreTimer = 0;
+    this.pendingTouchCombatPreview = null;
+    this.explorationAttackMode = false;
     this.knownOpenChestIds.clear();
     this.deathCollapseTimers.clear();
     this.actorTotalDist.clear();
@@ -4705,7 +4713,15 @@ export class IsoSceneView {
   }
 
   public stepCameraEdgePan(dt: number, viewportW: number, viewportH: number): void {
-    if (this.isDraggingCamera || this.game.combatState.active || this.game.pendingCombatConfirmation) {
+    const modalOpen =
+      typeof document !== 'undefined' && Boolean(document.querySelector(BLOCKING_MODAL_SELECTOR));
+    if (
+      this.isDraggingCamera ||
+      this.game.combatState.active ||
+      this.game.pendingCombatConfirmation ||
+      this.game.activeDialogue ||
+      modalOpen
+    ) {
       if (this.activeEdgeDirection !== null) {
         this.activeEdgeDirection = null;
         this.syncEdgeIndicatorDom();

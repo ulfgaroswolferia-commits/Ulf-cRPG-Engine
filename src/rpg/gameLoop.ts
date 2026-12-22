@@ -465,6 +465,8 @@ export class CrpgGameState {
   public isSurpriseAmbushActive = false;
   public surpriseBonusPending = false;
   public onStealthDetectionCheck?: (enemy: ActorEntity, distance: number) => boolean;
+  /** Optional host hook invoked before dungeon auto-aggro / stealth detection starts combat. Return true if handled. */
+  public onAutoAggroCombatStart?: (npcId: string) => boolean;
   private readonly combatAttackListeners = new Set<(event: CombatAttackEvent) => void>();
 
   public toggleStealth(): boolean {
@@ -486,6 +488,7 @@ export class CrpgGameState {
     if (
       !this.combatState.active ||
       this.isSequentialEnemyTurnActive ||
+      this.isCombatAnimationLocked() ||
       this.combatState.activeTurnActorId !== this.player.id
     ) {
       return false;
@@ -872,10 +875,59 @@ export class CrpgGameState {
     this.loadMap(initialMapId);
   }
 
+  protected clearPendingPlayerActions(): void {
+    this.player.pendingInteractionPropId = null;
+    this.player.pendingDialogueActorId = null;
+    this.player.pendingAttackTargetId = null;
+    this.player.pendingLootCorpseId = null;
+  }
+
+  protected clearPendingCombatRuntime(): void {
+    this.pendingCombatImpacts.length = 0;
+    this.combatAnimLockTimer = 0;
+    this.isEnemyTurnFastForwardHeld = false;
+    this.progression.activeCooldowns = {};
+  }
+
+  /**
+   * Bresenham tile line-of-sight check: returns false if an intermediate tile has
+   * a sight-blocking prop (walls, closed doors, buildings).
+   */
+  public hasTileLineOfSight(x0: number, y0: number, x1: number, y1: number): boolean {
+    let cx = Math.floor(x0);
+    let cy = Math.floor(y0);
+    const tx = Math.floor(x1);
+    const ty = Math.floor(y1);
+    const dx = Math.abs(tx - cx);
+    const dy = Math.abs(ty - cy);
+    const sx = cx < tx ? 1 : -1;
+    const sy = cy < ty ? 1 : -1;
+    let err = dx - dy;
+
+    while (cx !== tx || cy !== ty) {
+      const e2 = err * 2;
+      if (e2 > -dy) {
+        err -= dy;
+        cx += sx;
+      }
+      if (e2 < dx) {
+        err += dx;
+        cy += sy;
+      }
+      if (cx === tx && cy === ty) break;
+      const prop = this.getPropAtTile(cx, cy);
+      if (prop && prop.blocksSight && !prop.isOpen) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   protected resetRuntimeStateForCustomMap(): void {
     this.npcs.length = 0;
     this.activeDialogue = null;
     this.pendingCombatConfirmation = null;
+    this.clearPendingPlayerActions();
     this.combatState.active = false;
     this.isSequentialEnemyTurnActive = false;
     this.pendingEnemyCombatTurnIds = [];
@@ -887,9 +939,7 @@ export class CrpgGameState {
     this.isStealthActive = false;
     this.isSurpriseAmbushActive = false;
     this.surpriseBonusPending = false;
-    this.pendingCombatImpacts.length = 0;
-    this.combatAnimLockTimer = 0;
-    this.isEnemyTurnFastForwardHeld = false;
+    this.clearPendingCombatRuntime();
   }
 
   public loadMap(mapId: MapId): void {
@@ -2083,13 +2133,17 @@ export class CrpgGameState {
     const w = this.map.width;
     const h = this.map.height;
     this.propGrid = new Array(w * h);
+    const propPriority = (p: WorldPropEntity): number =>
+      (p.blocksMovement ? 4 : 0) + (p.blocksSight ? 2 : 0) + (p.interactive ? 1 : 0);
     for (const p of this.map.props) {
+      const pPrio = propPriority(p);
       for (let py = p.y; py < p.y + p.sizeY; py++) {
         if (py < 0 || py >= h) continue;
         const rowOffset = py * w;
         for (let px = p.x; px < p.x + p.sizeX; px++) {
           if (px < 0 || px >= w) continue;
-          if (!this.propGrid[rowOffset + px]) {
+          const existing = this.propGrid[rowOffset + px];
+          if (!existing || pPrio > propPriority(existing)) {
             this.propGrid[rowOffset + px] = p;
           }
         }
@@ -2374,7 +2428,7 @@ export class CrpgGameState {
       { x: enemy.tileX - 1, y: enemy.tileY + 1 },
       { x: enemy.tileX + 1, y: enemy.tileY - 1 }
     ]
-      .filter((t) => Boolean(this.map.tiles[t.y]?.[t.x]?.walkable))
+      .filter((t) => this.isTileWalkable(t.x, t.y, this.player.id))
       .sort(
         (a, b) =>
           Math.hypot(a.x - this.player.tileX, a.y - this.player.tileY) -
@@ -2387,12 +2441,11 @@ export class CrpgGameState {
     }
 
     const dest = candidates[0];
-    this.player.pendingDialogueActorId = null;
-    this.player.pendingInteractionPropId = null;
-    this.player.pendingLootCorpseId = null;
-    this.player.pendingAttackTargetId = enemy.id;
-    this.commandPlayerMoveTo(dest.x, dest.y);
-    return true;
+    const startedMove = this.commandPlayerMoveTo(dest.x, dest.y);
+    if (startedMove) {
+      this.player.pendingAttackTargetId = enemy.id;
+    }
+    return startedMove;
   }
 
   public startCombatWithEnemy(enemyId: string): boolean {
@@ -2409,7 +2462,7 @@ export class CrpgGameState {
 
     this.player.path = [];
     this.player.isMoving = false;
-    this.player.pendingAttackTargetId = null;
+    this.clearPendingPlayerActions();
 
     const participants: ActorEntity[] = [this.player, enemy];
     // Other nearby hostile enemies auto-join combat ONLY in dungeon locations (dung/dng);
@@ -3156,7 +3209,13 @@ export class CrpgGameState {
   }
 
   public endPlayerCombatTurn(asyncSequence = false): void {
-    if (!this.combatState.active) return;
+    if (
+      !this.combatState.active ||
+      this.isSequentialEnemyTurnActive ||
+      this.combatState.activeTurnActorId !== this.player.id
+    ) {
+      return;
+    }
 
     // Tick down player's temporary status effects from previous round
     if (this.player.combat) {
@@ -3237,7 +3296,13 @@ export class CrpgGameState {
     const moveApCost = ec.crippledLegsTurns > 0 ? 2 : 1;
     const maxRange = eSnap.derived.weaponProfile.maxRange;
     if (dist > maxRange + 0.45 && ec.ap >= moveApCost) {
-      const adj = this.findBestAdjacentWalkableTile(this.player.tileX, this.player.tileY, 1, 1);
+      const adj = this.findBestAdjacentWalkableTile(
+        this.player.tileX,
+        this.player.tileY,
+        1,
+        1,
+        enemy
+      );
       if (adj) {
         return { targetTile: adj };
       }
@@ -3757,7 +3822,9 @@ export class CrpgGameState {
     this.player.combat!.ap = this.player.combat!.maxAp;
     this.player.combat!.mana = this.player.combat!.maxMana ?? this.player.combat!.mana ?? 90;
     this.player.combat!.defending = false;
-    this.progression.activeCooldowns = {};
+    this.player.combat!.dazedHeadTurns = 0;
+    this.player.combat!.crippledLegsTurns = 0;
+    this.clearPendingCombatRuntime();
     this.player.path = [];
     this.player.isMoving = false;
 
@@ -3806,9 +3873,7 @@ export class CrpgGameState {
     if (this.isPlayerRunning && this.isStealthActive) {
       this.isStealthActive = false;
     }
-    this.player.pendingInteractionPropId = null;
-    this.player.pendingDialogueActorId = null;
-    this.player.pendingAttackTargetId = null;
+    this.clearPendingPlayerActions();
 
     if (
       this.combatState.active &&
@@ -3857,10 +3922,18 @@ export class CrpgGameState {
       const oppAttackers = this.getOpportunityAttackersForMove(dest.x, dest.y);
       if (oppAttackers.length > 0) {
         const opp = oppAttackers[0];
+        this.triggerCombatAttackSwing({
+          attacker: opp,
+          target: this.player,
+          isProjectile: false,
+          isHeavy: false,
+          isMiss: false
+        });
         const enemySnap = this.getActorCombatant(opp);
         const playerSnap = this.getActorCombatant(this.player);
         const oppDist = Math.hypot(opp.tileX - this.player.tileX, opp.tileY - this.player.tileY);
         const rng = () => Math.random();
+        // resolveCombatAttack already subtracts oppOut.damageDealt from this.player.combat.hp
         const oppOut = resolveCombatAttack(enemySnap, playerSnap, oppDist, 'quick', rng);
         opp.direction = deltaToDirection8(
           this.player.tileX - opp.tileX,
@@ -3877,7 +3950,6 @@ export class CrpgGameState {
           outcome: oppOut
         });
         if (oppOut.hit) {
-          this.player.combat.hp = Math.max(0, this.player.combat.hp - oppOut.damageDealt);
           this.player.hitRecoilTimer = 0.24;
           this.pushFloatingCombatText(
             this.player.x,
@@ -3932,14 +4004,15 @@ export class CrpgGameState {
     centerX: number,
     centerY: number,
     sizeX = 1,
-    sizeY = 1
+    sizeY = 1,
+    mover: ActorEntity = this.player
   ): WorldGridPoint | null {
     const candidates: WorldGridPoint[] = [];
     for (let y = centerY - 1; y <= centerY + sizeY; y++) {
       for (let x = centerX - 1; x <= centerX + sizeX; x++) {
         const insideFootprint =
           x >= centerX && x < centerX + sizeX && y >= centerY && y < centerY + sizeY;
-        if (!insideFootprint && this.isTileWalkable(x, y, this.player.id)) {
+        if (!insideFootprint && this.isTileWalkable(x, y, mover.id)) {
           candidates.push({ x, y });
         }
       }
@@ -3947,18 +4020,18 @@ export class CrpgGameState {
     if (candidates.length === 0) return null;
     candidates.sort(
       (a, b) =>
-        Math.hypot(a.x - this.player.tileX, a.y - this.player.tileY) -
-        Math.hypot(b.x - this.player.tileX, b.y - this.player.tileY)
+        Math.hypot(a.x - mover.tileX, a.y - mover.tileY) -
+        Math.hypot(b.x - mover.tileX, b.y - mover.tileY)
     );
     for (const candidate of candidates) {
       const path = findPathAStar3D(
         {
           width: this.map.width,
           height: this.map.height,
-          isWalkable: (x, y) => this.isTileWalkable(x, y, this.player.id),
+          isWalkable: (x, y) => this.isTileWalkable(x, y, mover.id),
           getElevation: (x, y) => this.map.tiles[y][x].z
         },
-        { x: this.player.tileX, y: this.player.tileY },
+        { x: mover.tileX, y: mover.tileY },
         candidate
       );
       if (path.length > 1) {
@@ -4931,7 +5004,10 @@ export class CrpgGameState {
         const aggroDist = npc.combat.aggroRadius || 3.5;
         if (this.isStealthActive) {
           const coneRange = Math.min(5.5, aggroDist + 1.5);
-          if (isTileInEnemyVisionCone(npc, this.player.tileX, this.player.tileY, coneRange)) {
+          if (
+            isTileInEnemyVisionCone(npc, this.player.tileX, this.player.tileY, coneRange) &&
+            this.hasTileLineOfSight(npc.tileX, npc.tileY, this.player.tileX, this.player.tileY)
+          ) {
             const detected = this.onStealthDetectionCheck
               ? this.onStealthDetectionCheck(npc, dist)
               : dist <= 2.2;
@@ -4943,14 +5019,19 @@ export class CrpgGameState {
                 `Wykryto Cię! ${npc.recipe.name} dostrzegł Twój ruch w cieniu.`,
                 'critical'
               );
-              this.startCombatWithEnemy(npc.id);
+              if (!this.onAutoAggroCombatStart?.(npc.id)) {
+                this.startCombatWithEnemy(npc.id);
+              }
               break;
             } else {
               npc.aggroCooldownTimer = 3.5;
               this.addLog(`Przemknąłeś niezauważony obok: ${npc.recipe.name}.`, 'info');
             }
           }
-        } else if (dist <= aggroDist) {
+        } else if (
+          dist <= aggroDist &&
+          this.hasTileLineOfSight(npc.tileX, npc.tileY, this.player.tileX, this.player.tileY)
+        ) {
           if (npc.aggroReactionTimer === undefined) {
             npc.aggroReactionTimer = 0.65;
             npc.direction = deltaToDirection8(
@@ -4963,7 +5044,9 @@ export class CrpgGameState {
             if (npc.aggroReactionTimer <= 0) {
               npc.aggroReactionTimer = undefined;
               this.sayNpcBark(npc.id, 'Stój! Kto idzie?! Zbrojni, do mnie!', 3.0);
-              this.startCombatWithEnemy(npc.id);
+              if (!this.onAutoAggroCombatStart?.(npc.id)) {
+                this.startCombatWithEnemy(npc.id);
+              }
               break;
             }
           }
