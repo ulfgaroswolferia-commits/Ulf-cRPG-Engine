@@ -335,6 +335,7 @@ export class HudOverlay {
       !e.metaKey &&
       this.game.combatState.activeTurnActorId === this.game.player.id &&
       !this.game.isSequentialEnemyTurnActive &&
+      !this.game.isCombatAnimationLocked() &&
       e.key === '3'
     ) {
       this.isCombatAdvancedOpen = false;
@@ -348,6 +349,7 @@ export class HudOverlay {
       !e.metaKey &&
       this.game.combatState.activeTurnActorId === this.game.player.id &&
       !this.game.isSequentialEnemyTurnActive &&
+      !this.game.isCombatAnimationLocked() &&
       (e.key === '4' || e.key === '5' || e.key === '6' || e.key === '7')
     ) {
       const slotIdx = Number(e.key) - 4;

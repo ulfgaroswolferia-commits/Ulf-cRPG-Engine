@@ -4678,6 +4678,13 @@ export class IsoSceneView {
       this.forcedEdgeDirection = null;
       this.keysDown.clear();
       this.isHighlightAltHeld = false;
+      this.isDraggingCamera = false;
+      this.isPaintingWithBrush = false;
+      this.lastPaintedTileKey = '';
+      activeTouchPointers.clear();
+      touchTapCandidate = null;
+      pinchLastDist = null;
+      pinchLastMid = null;
     }, { signal });
   }
 
