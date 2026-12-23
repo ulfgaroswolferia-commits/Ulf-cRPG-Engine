@@ -217,7 +217,7 @@ export function resolvePropVisualTransform(
 }
 
 export const BLOCKING_MODAL_SELECTOR =
-  '.character-backdrop, .credits-modal-backdrop, .dialogue-backdrop, .combat-confirm-backdrop, .combat-report-modal-backdrop, .item-details-backdrop, .ostrze-overlay';
+  '.character-backdrop, .credits-modal-backdrop, .dialogue-backdrop, .combat-confirm-backdrop, .combat-report-modal-backdrop, .item-details-backdrop, .ostrze-overlay, .ostrze-mobile-drawer-backdrop.is-open';
 
 export {
   clearCustomActorSprites,
@@ -1367,12 +1367,35 @@ export class IsoSceneView {
 
   public confirmPendingTouchCombatPreview(): void {
     if (!this.pendingTouchCombatPreview || !this.game.combatState.active) return;
-    const { x, y, clientX, clientY, isHostile } = this.pendingTouchCombatPreview;
-    const z = this.game.map.tiles[y]?.[x]?.z ?? 0;
+    const isPlayerTurn =
+      this.game.combatState.activeTurnActorId === this.game.player.id &&
+      !this.game.isSequentialEnemyTurnActive;
+    if (!isPlayerTurn) {
+      this.cancelPendingTouchCombatPreview();
+      return;
+    }
+    const { x, y, enemyId, isHostile } = this.pendingTouchCombatPreview;
     this.pendingTouchCombatPreview = null;
     this.onCombatEnemyHoverChange?.(null);
-    this.spawnTouchTapRipple(x, y, z, isHostile ? 0xef4444 : 0xf5c451);
-    this.touchCombatExecutor?.(clientX, clientY);
+
+    if (isHostile && enemyId) {
+      const targetEnemy = this.game.npcs.find(
+        (n) => n.id === enemyId && n.combat?.isHostile && n.combat.isAlive
+      );
+      if (!targetEnemy) {
+        this.onUiStateChange?.();
+        return;
+      }
+      const z = this.game.map.tiles[targetEnemy.tileY]?.[targetEnemy.tileX]?.z ?? 0;
+      this.spawnTouchTapRipple(targetEnemy.tileX, targetEnemy.tileY, z, 0xef4444);
+      this.game.commandTalkToNpc(targetEnemy.id);
+      this.onUiStateChange?.();
+      return;
+    }
+
+    const z = this.game.map.tiles[y]?.[x]?.z ?? 0;
+    this.spawnTouchTapRipple(x, y, z, 0xf5c451);
+    this.game.commandPlayerMoveTo(x, y, false);
     this.onUiStateChange?.();
   }
 
@@ -2061,6 +2084,7 @@ export class IsoSceneView {
   }
 
   public rotateCamera(deltaSteps: 1 | -1): void {
+    this.cancelPendingTouchCombatPreview();
     this.rotation = (((this.rotation + deltaSteps) % 4 + 4) % 4) as CameraRotation;
     this.centerCameraOnPlayer();
     this.game.addLog(
@@ -2599,6 +2623,7 @@ export class IsoSceneView {
   }
 
   public centerCameraOnPlayer(): void {
+    this.cancelPendingTouchCombatPreview();
     this.centerCameraOnTile(this.game.player.x, this.game.player.y, this.game.player.z, false);
   }
 
@@ -4197,14 +4222,26 @@ export class IsoSceneView {
         return;
       }
 
-      // Standard cRPG interaction / movement
-      const npcAtTile =
-        this.game.npcs.find(
-          (n) => n.tileX === x && n.tileY === y && (!n.combat || n.combat.isAlive)
-        ) ??
-        (touchFallback?.npcId
-          ? this.game.npcs.find((n) => n.id === touchFallback.npcId)
-          : undefined);
+      // Standard cRPG interaction / movement (prefer hostile targets during active combat)
+      const npcAtTile = this.game.combatState.active
+        ? this.game.npcs.find(
+            (n) => n.tileX === x && n.tileY === y && n.combat?.isHostile && n.combat.isAlive
+          ) ??
+          (touchFallback?.hostileNpcId
+            ? this.game.npcs.find((n) => n.id === touchFallback.hostileNpcId && n.combat?.isAlive)
+            : undefined) ??
+          this.game.npcs.find(
+            (n) => n.tileX === x && n.tileY === y && (!n.combat || n.combat.isAlive)
+          ) ??
+          (touchFallback?.npcId
+            ? this.game.npcs.find((n) => n.id === touchFallback.npcId)
+            : undefined)
+        : this.game.npcs.find(
+            (n) => n.tileX === x && n.tileY === y && (!n.combat || n.combat.isAlive)
+          ) ??
+          (touchFallback?.npcId
+            ? this.game.npcs.find((n) => n.id === touchFallback.npcId)
+            : undefined);
       if (npcAtTile) {
         this.game.commandTalkToNpc(npcAtTile.id);
         this.onUiStateChange?.();
@@ -4362,9 +4399,10 @@ export class IsoSceneView {
             }, 2800);
           }, TOUCH_LONG_PRESS_MS);
         } else if (activeTouchPointers.size === 2) {
-          // 2-finger pinch-to-zoom & pan cancels any pending 1-finger tap or long-press
+          // 2-finger pinch-to-zoom & pan cancels any pending 1-finger tap, preview or long-press
           clearTouchLongPressTimer();
           touchTapCandidate = null;
+          this.cancelPendingTouchCombatPreview();
           const pts = Array.from(activeTouchPointers.values());
           pinchLastDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
           pinchLastMid = {

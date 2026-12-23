@@ -68,6 +68,7 @@ export class CombatAudioEngine {
   private ambienceSource: AudioBufferSourceNode | null = null;
   private ambienceGain: GainNode | null = null;
   private ambiencePendingLoads = new Set<string>();
+  private gestureAbortController: AbortController | null = null;
 
   public static getInstance(): CombatAudioEngine {
     if (!CombatAudioEngine.instance) {
@@ -92,14 +93,19 @@ export class CombatAudioEngine {
       }
     } catch {}
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this.gestureAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const listenerOpts: AddEventListenerOptions = this.gestureAbortController
+        ? { passive: true, signal: this.gestureAbortController.signal }
+        : { passive: true };
       const unlockOnGesture = (): void => {
+        if (this.isMuted) return;
         if (!this.ctx || (this.ctx.state as string) !== 'running') {
           this.ensureContextRunning();
         }
       };
-      window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
-      window.addEventListener('touchstart', unlockOnGesture, { passive: true });
-      window.addEventListener('keydown', unlockOnGesture, { passive: true });
+      window.addEventListener('pointerdown', unlockOnGesture, listenerOpts);
+      window.addEventListener('touchstart', unlockOnGesture, listenerOpts);
+      window.addEventListener('keydown', unlockOnGesture, listenerOpts);
     }
   }
 
@@ -178,6 +184,8 @@ export class CombatAudioEngine {
   }
 
   public dispose(): void {
+    this.gestureAbortController?.abort();
+    this.gestureAbortController = null;
     this.stopAmbience();
     if (this.ctx) {
       this.ctx.close().catch(() => {});

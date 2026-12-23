@@ -467,6 +467,8 @@ export class CrpgGameState {
   public onStealthDetectionCheck?: (enemy: ActorEntity, distance: number) => boolean;
   /** Optional host hook invoked before dungeon auto-aggro / stealth detection starts combat. Return true if handled. */
   public onAutoAggroCombatStart?: (npcId: string) => boolean;
+  /** Optional host predicate returning true when an external DOM modal/dialogue is open (pauses dungeon auto-aggro). */
+  public isExternalModalOpen?: () => boolean;
   private readonly combatAttackListeners = new Set<(event: CombatAttackEvent) => void>();
 
   public toggleStealth(): boolean {
@@ -4998,6 +5000,7 @@ export class CrpgGameState {
         !this.combatState.active &&
         !this.activeDialogue &&
         !this.pendingCombatConfirmation &&
+        !this.isExternalModalOpen?.() &&
         (!npc.aggroCooldownTimer || npc.aggroCooldownTimer <= 0)
       ) {
         const dist = Math.hypot(this.player.tileX - npc.tileX, this.player.tileY - npc.tileY);

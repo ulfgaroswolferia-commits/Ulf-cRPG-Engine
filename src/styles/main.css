@@ -68,6 +68,10 @@ body,
   pointer-events: none;
 }
 
+body.hud-elevated #hud-root {
+  z-index: 980;
+}
+
 #hud-root button,
 #hud-root select,
 #hud-root .top-bar,
