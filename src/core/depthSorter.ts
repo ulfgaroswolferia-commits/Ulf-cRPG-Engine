@@ -69,8 +69,18 @@ let topoScratchCap = 0;
 let topoInDegree = new Int32Array(0);
 let topoVisited = new Uint8Array(0);
 let topoKeys = new Float64Array(0);
+let topoSxMin = new Float64Array(0);
+let topoSxMax = new Float64Array(0);
+const topoOrderBySx: number[] = [];
 const topoAdj: number[][] = [];
 const topoHeap: number[] = [];
+
+/**
+ * Horizontal isometric corridor margin (in rx - ry tile units) for broad-phase pruning.
+ * Entities separated by more than this margin along screen-X cannot visually overlap,
+ * so skipping pairwise DAG edges preserves exact visual z-order while reducing O(n^2) to O(n log n + k).
+ */
+const ISO_CORRIDOR_PAD = 2.5;
 
 function compareTopoNodes<T extends DepthBox3D>(i: number, j: number, entities: T[]): number {
   const diff = topoKeys[i] - topoKeys[j];
@@ -114,29 +124,55 @@ function topoHeapPop<T extends DepthBox3D>(entities: T[]): number {
   return top;
 }
 
-export function sortEntitiesTopological<T extends DepthBox3D>(entities: T[]): T[] {
+export function sortEntitiesTopological<T extends DepthBox3D>(
+  entities: T[],
+  outResult?: T[]
+): T[] {
   const n = entities.length;
-  if (n <= 1) return [...entities];
+  if (n <= 1) {
+    if (outResult) {
+      outResult.length = n;
+      if (n === 1) outResult[0] = entities[0];
+      return outResult;
+    }
+    return [...entities];
+  }
 
   if (n > topoScratchCap) {
     topoScratchCap = n;
     topoInDegree = new Int32Array(n);
     topoVisited = new Uint8Array(n);
     topoKeys = new Float64Array(n);
+    topoSxMin = new Float64Array(n);
+    topoSxMax = new Float64Array(n);
     while (topoAdj.length < n) topoAdj.push([]);
   }
 
+  topoOrderBySx.length = n;
   for (let i = 0; i < n; i++) {
+    const e = entities[i];
     topoInDegree[i] = 0;
     topoVisited[i] = 0;
-    topoKeys[i] = getCentroidDepthKey(entities[i]);
+    topoKeys[i] = getCentroidDepthKey(e);
+    topoSxMin[i] = e.rxMin - e.ryMax;
+    topoSxMax[i] = e.rxMax - e.ryMin;
+    topoOrderBySx[i] = i;
     topoAdj[i].length = 0;
   }
   topoHeap.length = 0;
 
-  for (let i = 0; i < n; i++) {
+  // Sweep-and-prune broad phase along isometric screen-X corridor (rx - ry)
+  topoOrderBySx.sort((aIdx, bIdx) => topoSxMin[aIdx] - topoSxMin[bIdx]);
+
+  for (let p = 0; p < n; p++) {
+    const i = topoOrderBySx[p];
     const a = entities[i];
-    for (let j = i + 1; j < n; j++) {
+    const aSxMaxPad = topoSxMax[i] + ISO_CORRIDOR_PAD;
+    for (let q = p + 1; q < n; q++) {
+      const j = topoOrderBySx[q];
+      if (topoSxMin[j] > aSxMaxPad) {
+        break;
+      }
       const b = entities[j];
       if (isBehindInIsoSpace(a, b)) {
         topoAdj[i].push(j);
@@ -154,7 +190,8 @@ export function sortEntitiesTopological<T extends DepthBox3D>(entities: T[]): T[
     }
   }
 
-  const result: T[] = new Array(n);
+  const result: T[] = outResult ?? new Array(n);
+  result.length = n;
   let outIdx = 0;
 
   while (outIdx < n) {

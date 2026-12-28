@@ -34,15 +34,25 @@ import {
   generateRandomCharacterRecipe
 } from '../assets/characterBakery';
 import {
+  clearGlionoxCaches,
   getOgaGroundMicroTuftPbr,
   preloadGlionoxForestAssets
 } from '../assets/glionoxAtlas';
 import {
+  clearProceduralPropCache,
   clearProceduralTileCache,
   generatePropPbrBuffers,
   generateTilePbrBuffers,
   SynthesizedPbrBufferPair
 } from '../assets/proceduralForge';
+import {
+  disposeDualPbrTexturePair,
+  LruTextureCache
+} from './textureCacheManager';
+import {
+  RenderNodePool,
+  type PooledRenderableNode
+} from './renderNodePool';
 import {
   clearCustomActorSprites,
   mapIsoDirection8ToBlenderDir,
@@ -1286,7 +1296,17 @@ export class IsoSceneView {
   public readonly app: Application;
   public readonly game: CrpgGameState;
   public rotation: CameraRotation = 0;
-  public bufferMode: RenderBufferMode = 'final_pbr';
+  private _bufferMode: RenderBufferMode = 'final_pbr';
+  public get bufferMode(): RenderBufferMode {
+    return this._bufferMode;
+  }
+  public set bufferMode(mode: RenderBufferMode) {
+    if (this._bufferMode === mode) return;
+    this._bufferMode = mode;
+    if (mode === 'normal_map') {
+      this.invalidateAliasedNormalTextures();
+    }
+  }
   public activeTool: InspectorToolMode = 'interact';
   public editorTerrainType: TileTerrainType = 'forest_grass';
   public editorTerrainWalkable = true;
@@ -1452,13 +1472,28 @@ export class IsoSceneView {
   private cachedFloorStaticKey = '';
   private cachedWaterTiles: Array<{ rx: number; ry: number; sx: number; sy: number }> = [];
 
-  private readonly tileTextureCache = new Map<string, DualPbrTexturePair>();
-  private readonly transitionTextureCache = new Map<string, DualPbrTexturePair>();
-  private readonly microFoliageTextureCache = new Map<number, DualPbrTexturePair>();
-  private readonly propTextureCache = new Map<string, DualPbrTexturePair>();
-  private readonly customPropImageCache = new Map<string, DualPbrTexturePair>();
+  private readonly tileTextureCache = new LruTextureCache<string, DualPbrTexturePair>(
+    512,
+    disposeDualPbrTexturePair
+  );
+  private readonly transitionTextureCache = new LruTextureCache<string, DualPbrTexturePair>(
+    512,
+    disposeDualPbrTexturePair
+  );
+  private readonly microFoliageTextureCache = new LruTextureCache<number, DualPbrTexturePair>(
+    8,
+    disposeDualPbrTexturePair
+  );
+  private readonly propTextureCache = new LruTextureCache<string, DualPbrTexturePair>(
+    128,
+    disposeDualPbrTexturePair
+  );
+  private readonly customPropImageCache = new LruTextureCache<string, DualPbrTexturePair>(
+    128,
+    disposeDualPbrTexturePair
+  );
   private readonly customPropLoadingUrls = new Set<string>();
-  private readonly customActorImageCache = new Map<
+  private readonly customActorImageCache = new LruTextureCache<
     string,
     {
       walkFrames: DualPbrTexturePair[];
@@ -1468,7 +1503,25 @@ export class IsoSceneView {
       attackFollowThrough: DualPbrTexturePair;
       hitRecoil: DualPbrTexturePair;
     }
-  >();
+  >(64, (atlas) => {
+    const seen = new Set<DualPbrTexturePair>();
+    for (const pair of [
+      ...atlas.walkFrames,
+      ...atlas.idleFrames,
+      atlas.attackWindup,
+      atlas.attackStrike,
+      atlas.attackFollowThrough,
+      atlas.hitRecoil
+    ]) {
+      if (seen.has(pair)) continue;
+      seen.add(pair);
+      disposeDualPbrTexturePair(pair);
+    }
+  });
+  private readonly renderNodePool = new RenderNodePool();
+  private readonly frameRenderables: PooledRenderableNode[] = [];
+  private readonly sortedFrameRenderables: PooledRenderableNode[] = [];
+  private readonly popupTileSlots = new Map<string, number>();
   private readonly customActorLoadingUrls = new Set<string>();
   private readonly spriteSheet3DClipCache = new Map<
     string,
@@ -2683,18 +2736,17 @@ export class IsoSceneView {
       baked.sheetWidth,
       baked.sheetHeight
     );
-    const baseNormal = rgbaBufferToTexture(
-      baked.normalMaterialRGBA,
-      baked.sheetWidth,
-      baked.sheetHeight
-    );
+    const needNormalTex = this._bufferMode === 'normal_map';
+    const baseNormal = needNormalTex
+      ? rgbaBufferToTexture(baked.normalMaterialRGBA, baked.sheetWidth, baked.sheetHeight)
+      : baseAlbedo;
 
     const albedoFrames: Texture[][] = [];
-    const normalFrames: Texture[][] = [];
+    const normalFrames: Texture[][] = needNormalTex ? [] : albedoFrames;
 
     for (let dir = 0; dir < baked.directions; dir++) {
       const dirAlbedo: Texture[] = [];
-      const dirNormal: Texture[] = [];
+      const dirNormal: Texture[] | null = needNormalTex ? [] : null;
       for (let frame = 0; frame < baked.framesPerDirection; frame++) {
         const rect = new Rectangle(
           frame * baked.frameWidth,
@@ -2708,15 +2760,19 @@ export class IsoSceneView {
             frame: rect
           })
         );
-        dirNormal.push(
-          new Texture({
-            source: baseNormal.source,
-            frame: rect
-          })
-        );
+        if (dirNormal) {
+          dirNormal.push(
+            new Texture({
+              source: baseNormal.source,
+              frame: rect
+            })
+          );
+        }
       }
       albedoFrames.push(dirAlbedo);
-      normalFrames.push(dirNormal);
+      if (dirNormal) {
+        normalFrames.push(dirNormal);
+      }
     }
 
     // Extract South-West (dir 3) idle frame as crisp UI Paperdoll Portrait DataURL
@@ -2837,9 +2893,13 @@ export class IsoSceneView {
     if (existing) return existing;
 
     const synth: SynthesizedPbrBufferPair = generateTilePbrBuffers(terrain, z, variant);
+    const albedo = rgbaBufferToTexture(synth.albedoRGBA, synth.width, synth.height);
     const pair: DualPbrTexturePair = {
-      albedo: rgbaBufferToTexture(synth.albedoRGBA, synth.width, synth.height),
-      normalMat: rgbaBufferToTexture(synth.normalMaterialRGBA, synth.width, synth.height),
+      albedo,
+      normalMat:
+        this._bufferMode === 'normal_map'
+          ? rgbaBufferToTexture(synth.normalMaterialRGBA, synth.width, synth.height)
+          : albedo,
       anchorX: synth.anchorX,
       anchorY: synth.anchorY
     };
@@ -2860,9 +2920,13 @@ export class IsoSceneView {
     if (existing) return existing;
 
     const synth = generateTerrainTransitionPbr(terrain, slot, kind, variant);
+    const albedo = rgbaBufferToTexture(synth.albedoRGBA, synth.width, synth.height);
     const pair: DualPbrTexturePair = {
-      albedo: rgbaBufferToTexture(synth.albedoRGBA, synth.width, synth.height),
-      normalMat: rgbaBufferToTexture(synth.normalMaterialRGBA, synth.width, synth.height),
+      albedo,
+      normalMat:
+        this._bufferMode === 'normal_map'
+          ? rgbaBufferToTexture(synth.normalMaterialRGBA, synth.width, synth.height)
+          : albedo,
       anchorX: synth.anchorX,
       anchorY: synth.anchorY
     };
@@ -2878,9 +2942,13 @@ export class IsoSceneView {
     const synth = getOgaGroundMicroTuftPbr(vNorm);
     if (!synth) return null;
 
+    const albedo = rgbaBufferToTexture(synth.albedoRGBA, synth.width, synth.height);
     const pair: DualPbrTexturePair = {
-      albedo: rgbaBufferToTexture(synth.albedoRGBA, synth.width, synth.height),
-      normalMat: rgbaBufferToTexture(synth.normalMaterialRGBA, synth.width, synth.height),
+      albedo,
+      normalMat:
+        this._bufferMode === 'normal_map'
+          ? rgbaBufferToTexture(synth.normalMaterialRGBA, synth.width, synth.height)
+          : albedo,
       anchorX: synth.anchorX,
       anchorY: synth.anchorY
     };
@@ -3036,10 +3104,106 @@ export class IsoSceneView {
     if (!mapChanged) return;
     if (this.lastRenderedMapId !== '') {
       this.evictOffMap3DSpriteSheets();
+      this.evictOffMap2DTextureCaches();
       this.clearTransientSceneVfx();
     }
     this.lastRenderedMapId = this.game.map.id;
     this.lastRenderedSceneNonce = this.game.sceneLoadNonce;
+  }
+
+  private clearFloorStaticLayer(): void {
+    const prevStatic = this.floorStaticLayer.removeChildren();
+    for (const ch of prevStatic) ch.destroy();
+    this.cachedFloorStaticKey = '';
+    this.cachedFloorTintKey = '';
+    this.cachedFloorStaticTintEntries = [];
+    this.cachedWaterTiles = [];
+  }
+
+  private invalidateAliasedNormalTextures(): void {
+    // Always detach & destroy floorStaticLayer sprites BEFORE destroying textures they reference
+    this.clearFloorStaticLayer();
+    this.tileTextureCache.evictMatching((pair) => pair.normalMat === pair.albedo);
+    this.transitionTextureCache.evictMatching((pair) => pair.normalMat === pair.albedo);
+    this.microFoliageTextureCache.evictMatching((pair) => pair.normalMat === pair.albedo);
+    this.propTextureCache.evictMatching((pair) => pair.normalMat === pair.albedo);
+    this.customPropImageCache.evictMatching((pair) => pair.normalMat === pair.albedo);
+    this.customActorImageCache.evictMatching(
+      (atlas) =>
+        atlas.idleFrames.length > 0 && atlas.idleFrames[0].normalMat === atlas.idleFrames[0].albedo
+    );
+    for (const [key, clip] of Array.from(this.spriteSheet3DClipCache.entries())) {
+      if (!clip.normalFrames) {
+        for (const dir of clip.albedoFrames) {
+          for (const t of dir) t.destroy(false);
+        }
+        clip.albedoBase.destroy(true);
+        this.spriteSheet3DClipCache.delete(key);
+      }
+    }
+    for (const [key, charTex] of Array.from(this.characterTextureCache.entries())) {
+      if (charTex.normalFrames === charTex.albedoFrames) {
+        this.disposeCharacterTextureEntry(charTex);
+        this.characterTextureCache.delete(key);
+      }
+    }
+  }
+
+  private evictOffMap2DTextureCaches(): void {
+    // Detach floorStaticLayer sprites BEFORE destroying transition/tile textures so PixiJS never renders a destroyed TextureSource
+    this.clearFloorStaticLayer();
+    // Always clear transition textures on map change (biome transitions are cheap to rebuild)
+    this.transitionTextureCache.clear();
+    clearTerrainTransitionCache();
+
+    const propBudget = this.isMobilePerfProfile ? 64 : 128;
+    const actorBudget = this.isMobilePerfProfile ? 32 : 64;
+
+    if (this.customPropImageCache.size > propBudget) {
+      const keepPropKeys = new Set<string>();
+      for (const prop of this.game.map.props) {
+        const spec = resolveCustomPropSprite({
+          id: prop.id,
+          kind: prop.kind,
+          isOpen: prop.isOpen
+        });
+        if (spec) {
+          keepPropKeys.add(
+            `${spec.url}|${spec.targetWidthPx ?? 0}|${spec.anchorX ?? 0.5}|${spec.anchorY ?? 0.86}|${spec.allowMirrorX ? 1 : 0}`
+          );
+        }
+      }
+      this.customPropImageCache.evictOldestOutsideSet(keepPropKeys, propBudget);
+    }
+
+    if (this.propTextureCache.size > propBudget) {
+      this.propTextureCache.evictOldestOutsideSet(new Set<string>(), propBudget);
+    }
+
+    if (this.customActorImageCache.size > actorBudget) {
+      const keepActorKeys = new Set<string>();
+      const actors = [this.game.player, ...this.game.npcs];
+      for (const actor of actors) {
+        const spec = resolveCustomActorSprite({
+          id: actor.id,
+          name: actor.recipe?.name,
+          title: actor.recipe?.title,
+          isPlayer: actor.id === this.game.player.id,
+          mainHand: actor.recipe?.equipment?.mainHand ?? undefined
+        });
+        if (spec) {
+          const th = spec.targetHeightPx ?? 84;
+          const ax = spec.anchorX ?? 0.5;
+          const ay = spec.anchorY ?? 0.88;
+          const ko = spec.keyOutWhiteBackground ? 1 : 0;
+          keepActorKeys.add(`${spec.frontUrl}|${th}|${ax}|${ay}|${ko}`);
+          if (spec.backUrl) {
+            keepActorKeys.add(`${spec.backUrl}|${th}|${ax}|${ay}|${ko}`);
+          }
+        }
+      }
+      this.customActorImageCache.evictOldestOutsideSet(keepActorKeys, actorBudget);
+    }
   }
 
   private touchSpriteSheet3DCache(cacheKey: string) {
@@ -3743,9 +3907,13 @@ export class IsoSceneView {
     if (existing) return existing;
 
     const synth = generatePropPbrBuffers(kind, isOpen, rotW, rotH, variant);
+    const albedo = rgbaBufferToTexture(synth.albedoRGBA, synth.width, synth.height);
     const pair: DualPbrTexturePair = {
-      albedo: rgbaBufferToTexture(synth.albedoRGBA, synth.width, synth.height),
-      normalMat: rgbaBufferToTexture(synth.normalMaterialRGBA, synth.width, synth.height),
+      albedo,
+      normalMat:
+        this._bufferMode === 'normal_map'
+          ? rgbaBufferToTexture(synth.normalMaterialRGBA, synth.width, synth.height)
+          : albedo,
       anchorX: synth.anchorX,
       anchorY: synth.anchorY
     };
@@ -3813,54 +3981,16 @@ export class IsoSceneView {
   }
 
   private clearCachedTextures(): void {
-    for (const pair of this.tileTextureCache.values()) {
-      pair.albedo.destroy(true);
-      pair.normalMat.destroy(true);
-    }
     this.tileTextureCache.clear();
-
-    for (const pair of this.transitionTextureCache.values()) {
-      pair.albedo.destroy(true);
-      pair.normalMat.destroy(true);
-    }
     this.transitionTextureCache.clear();
-
-    for (const pair of this.microFoliageTextureCache.values()) {
-      pair.albedo.destroy(true);
-      pair.normalMat.destroy(true);
-    }
     this.microFoliageTextureCache.clear();
-
-    for (const pair of this.propTextureCache.values()) {
-      pair.albedo.destroy(true);
-      pair.normalMat.destroy(true);
-    }
     this.propTextureCache.clear();
-
-    for (const pair of this.customPropImageCache.values()) {
-      pair.albedo.destroy(true);
-      if (pair.normalMat !== pair.albedo) pair.normalMat.destroy(true);
-    }
     this.customPropImageCache.clear();
     this.customPropLoadingUrls.clear();
-    for (const atlas of this.customActorImageCache.values()) {
-      const seen = new Set<DualPbrTexturePair>();
-      for (const pair of [
-        ...atlas.walkFrames,
-        ...atlas.idleFrames,
-        atlas.attackWindup,
-        atlas.attackStrike,
-        atlas.attackFollowThrough,
-        atlas.hitRecoil
-      ]) {
-        if (seen.has(pair)) continue;
-        seen.add(pair);
-        pair.albedo.destroy(true);
-        if (pair.normalMat !== pair.albedo) pair.normalMat.destroy(true);
-      }
-    }
     this.customActorImageCache.clear();
     this.customActorLoadingUrls.clear();
+    clearProceduralPropCache();
+    clearGlionoxCaches();
     for (const clip of this.spriteSheet3DClipCache.values()) {
       for (const dir of clip.albedoFrames) {
         for (const t of dir) t.destroy(false);
@@ -3944,7 +4074,9 @@ export class IsoSceneView {
       }
     };
     disposeGrid(charTex.albedoFrames);
-    disposeGrid(charTex.normalFrames);
+    if (charTex.normalFrames !== charTex.albedoFrames) {
+      disposeGrid(charTex.normalFrames);
+    }
   }
 
   public destroy(): void {
@@ -8078,11 +8210,6 @@ export class IsoSceneView {
     }
 
     // 3. Build 3D Bounding Boxes for Props and Characters & Run Topological DAG Sorter
-    type RenderableNode = DepthBox3D & {
-      kind: 'prop' | 'actor';
-      render: (orderIndex: number, totalCount: number, playerBox: DepthBox3D) => void;
-    };
-
     const playerRot = toRotatedContinuous(
       this.game.player.x,
       this.game.player.y,
@@ -8100,63 +8227,31 @@ export class IsoSceneView {
       zMax: this.game.player.z + 1.9
     };
 
-    const renderables: RenderableNode[] = [];
+    this.renderNodePool.reset();
+    const renderables = this.frameRenderables;
+    renderables.length = 0;
     const worldLabelBounds: LabelRect[] = [];
     const batchedHpBarsGfx = this.displayPool.graphics();
     let hasBatchedHpBars = false;
 
-    for (const prop of this.game.map.props) {
-      // Non-interactive perched_crow props on outdoor maps are rendered as living spookable 3D crows by AmbientCrowSystem
-      if (prop.kind === 'perched_crow' && !prop.interactive && this.cachedIsOutdoor) {
-        continue;
-      }
-      const vis = this.game.fov.getVisibility(prop.x, prop.y);
-      if (vis === 'unexplored' && this.game.fogOfWarEnabled && this.bufferMode === 'final_pbr') {
-        continue;
-      }
-
-      const fp = rotateFootprint(
-        prop.x,
-        prop.y,
-        prop.sizeX,
-        prop.sizeY,
-        mapW,
-        mapH,
-        this.rotation
-      );
-
+    const renderPropNode = (
+      node: PooledRenderableNode,
+      orderIndex: number,
+      totalCount: number,
+      pBox: DepthBox3D
+    ): void => {
+      const prop = node.propRef!;
+      const fp = { rx: node.rotRx, ry: node.rotRy, width: node.rotW, height: node.rotH };
       const vt = resolvePropVisualTransform(prop);
-      const scr = vt.centerOnFootprint
-        ? gridToScreen(fp.rx + fp.width * 0.5, fp.ry + fp.height * 0.5, prop.z)
-        : gridToScreen(fp.rx + 0.5, fp.ry + 0.5, prop.z);
-      if (
-        scr.x < minLocalX - 500 ||
-        scr.x > maxLocalX + 500 ||
-        scr.y < minLocalY - 600 ||
-        scr.y > maxLocalY + 500
-      ) {
-        continue;
-      }
-
-      renderables.push({
-        id: prop.id,
-        kind: 'prop',
-        rxMin: fp.rx + 0.05,
-        rxMax: fp.rx + fp.width - 0.05,
-        ryMin: fp.ry + 0.05,
-        ryMax: fp.ry + fp.height - 0.05,
-        zMin: prop.z,
-        zMax: prop.z + prop.heightZ,
-        occludesVision: prop.blocksSight && (!prop.isOpen || prop.kind !== 'door'),
-        render: (orderIndex, totalCount, pBox) => {
-          const texPair = this.getPropTexturePair(
-            prop.kind,
-            Boolean(prop.isOpen),
-            fp.width,
-            fp.height,
-            prop.variant ?? ((prop.x * 7 + prop.y * 13) % 9),
-            prop.id
-          );
+      const scr = { x: node.scrX, y: node.scrY };
+      const texPair = this.getPropTexturePair(
+        prop.kind,
+        Boolean(prop.isOpen),
+        fp.width,
+        fp.height,
+        prop.variant ?? ((prop.x * 7 + prop.y * 13) % 9),
+        prop.id
+      );
 
           // Grounding Ambient Occlusion (AO) & Directional Penumbra Shadow for solid props
           if (this.bufferMode === 'final_pbr') {
@@ -8585,47 +8680,72 @@ export class IsoSceneView {
             badge.position.set(scr.x, scr.y - 36);
             this.debugOverlayContainer.addChild(badge);
           }
-        }
-      });
+    };
+
+    for (const prop of this.game.map.props) {
+      // Non-interactive perched_crow props on outdoor maps are rendered as living spookable 3D crows by AmbientCrowSystem
+      if (prop.kind === 'perched_crow' && !prop.interactive && this.cachedIsOutdoor) {
+        continue;
+      }
+      const vis = this.game.fov.getVisibility(prop.x, prop.y);
+      if (vis === 'unexplored' && this.game.fogOfWarEnabled && this.bufferMode === 'final_pbr') {
+        continue;
+      }
+
+      const fp = rotateFootprint(
+        prop.x,
+        prop.y,
+        prop.sizeX,
+        prop.sizeY,
+        mapW,
+        mapH,
+        this.rotation
+      );
+
+      const vt = resolvePropVisualTransform(prop);
+      const scr = vt.centerOnFootprint
+        ? gridToScreen(fp.rx + fp.width * 0.5, fp.ry + fp.height * 0.5, prop.z)
+        : gridToScreen(fp.rx + 0.5, fp.ry + 0.5, prop.z);
+      if (
+        scr.x < minLocalX - 500 ||
+        scr.x > maxLocalX + 500 ||
+        scr.y < minLocalY - 600 ||
+        scr.y > maxLocalY + 500
+      ) {
+        continue;
+      }
+
+      const node = this.renderNodePool.acquire();
+      node.id = prop.id;
+      node.kind = 'prop';
+      node.nodeKind = 'prop';
+      node.propRef = prop;
+      node.rxMin = fp.rx + 0.05;
+      node.rxMax = fp.rx + fp.width - 0.05;
+      node.ryMin = fp.ry + 0.05;
+      node.ryMax = fp.ry + fp.height - 0.05;
+      node.zMin = prop.z;
+      node.zMax = prop.z + prop.heightZ;
+      node.occludesVision = prop.blocksSight && (!prop.isOpen || prop.kind !== 'door');
+      node.scrX = scr.x;
+      node.scrY = scr.y;
+      node.rotRx = fp.rx;
+      node.rotRy = fp.ry;
+      node.rotW = fp.width;
+      node.rotH = fp.height;
+      renderables.push(node);
     }
 
-    const allActors: ActorEntity[] = [this.game.player, ...this.game.npcs];
-    for (const actor of allActors) {
+    const renderActorNode = (
+      node: PooledRenderableNode,
+      orderIndex: number,
+      totalCount: number
+    ): void => {
+      const actor = node.actorRef!;
       const isDead = Boolean((actor.combat && !actor.combat.isAlive) || actor.isFallenCorpse);
-      const isPlayer = actor.id === this.game.player.id;
-      const vis = this.game.fov.getVisibility(actor.tileX, actor.tileY);
-      if (
-        !isPlayer &&
-        vis !== 'visible' &&
-        this.game.fogOfWarEnabled &&
-        this.bufferMode === 'final_pbr'
-      ) {
-        continue;
-      }
-
-      const rotPos = toRotatedContinuous(actor.x, actor.y, mapW, mapH, this.rotation);
-      const scr = gridToScreen(rotPos.rx, rotPos.ry, actor.z);
-      if (
-        !isPlayer &&
-        (scr.x < minLocalX - 120 ||
-          scr.x > maxLocalX + 120 ||
-          scr.y < minLocalY - 180 ||
-          scr.y > maxLocalY + 120)
-      ) {
-        continue;
-      }
-
-      renderables.push({
-        id: actor.id,
-        kind: 'actor',
-        rxMin: rotPos.rx - 0.32,
-        rxMax: rotPos.rx + 0.32,
-        ryMin: rotPos.ry - 0.32,
-        ryMax: rotPos.ry + 0.32,
-        zMin: actor.z,
-        zMax: isDead ? actor.z + 0.25 : actor.z + 1.9,
-        render: (orderIndex, totalCount) => {
-          const rotDir = rotateDirection8(actor.direction, this.rotation);
+      const isPlayer = node.isPlayer;
+      const scr = { x: node.scrX, y: node.scrY };
+      const rotDir = rotateDirection8(actor.direction, this.rotation);
           const archetype = resolveActorMotionArchetype(actor.id, actor.recipe.name, {
             isBossOrElite: actor.combat?.difficulty === 'very_hard',
             title: actor.recipe.title
@@ -9623,11 +9743,62 @@ export class IsoSceneView {
 
             this.debugOverlayContainer.addChild(bubbleBg, bubbleText);
           }
-        }
-      });
+    };
+
+    const allActors: ActorEntity[] = [this.game.player, ...this.game.npcs];
+    for (const actor of allActors) {
+      const isDead = Boolean((actor.combat && !actor.combat.isAlive) || actor.isFallenCorpse);
+      const isPlayer = actor.id === this.game.player.id;
+      const vis = this.game.fov.getVisibility(actor.tileX, actor.tileY);
+      if (
+        !isPlayer &&
+        vis !== 'visible' &&
+        this.game.fogOfWarEnabled &&
+        this.bufferMode === 'final_pbr'
+      ) {
+        continue;
+      }
+
+      const rotPos = toRotatedContinuous(actor.x, actor.y, mapW, mapH, this.rotation);
+      const scr = gridToScreen(rotPos.rx, rotPos.ry, actor.z);
+      if (
+        !isPlayer &&
+        (scr.x < minLocalX - 120 ||
+          scr.x > maxLocalX + 120 ||
+          scr.y < minLocalY - 180 ||
+          scr.y > maxLocalY + 120)
+      ) {
+        continue;
+      }
+
+      const node = this.renderNodePool.acquire();
+      node.id = actor.id;
+      node.kind = 'actor';
+      node.nodeKind = 'actor';
+      node.actorRef = actor;
+      node.isPlayer = isPlayer;
+      node.rxMin = rotPos.rx - 0.32;
+      node.rxMax = rotPos.rx + 0.32;
+      node.ryMin = rotPos.ry - 0.32;
+      node.ryMax = rotPos.ry + 0.32;
+      node.zMin = actor.z;
+      node.zMax = isDead ? actor.z + 0.25 : actor.z + 1.9;
+      node.occludesVision = false;
+      node.scrX = scr.x;
+      node.scrY = scr.y;
+      renderables.push(node);
     }
 
     // Include living ambient fauna in the topological DAG so they depth-sort properly behind foreground props/actors
+    const faunaDrawQueue: Array<{
+      tex: Texture;
+      anchorX: number;
+      anchorY: number;
+      scrX: number;
+      scrY: number;
+      scale: number;
+      alpha: number;
+    }> = [];
     if (this.bufferMode !== 'depth_dag') {
       for (let fi = 0; fi < this.ambientFauna.length; fi++) {
         const f = this.ambientFauna[fi];
@@ -9667,28 +9838,33 @@ export class IsoSceneView {
           .fill({ color: 0x050608, alpha: 0.34 * f.alpha });
         const dirAnchorY = spec.anchorYByDir?.[bDir] ?? spec.anchorY;
         const invDownscale = 1 / (loaded.texDownscale || 1);
-        renderables.push({
-          id: `fauna_${fi}_${f.kind}`,
-          kind: 'actor',
-          rxMin: rotF.rx - 0.25,
-          rxMax: rotF.rx + 0.25,
-          ryMin: rotF.ry - 0.25,
-          ryMax: rotF.ry + 0.25,
-          zMin: f.z,
-          zMax: f.z + (f.kind === 'deer' ? 1.1 : 0.6),
-          render: () => {
-            const sp = this.displayPool.sprite(frames[fIdx]);
-            sp.anchor.set(spec.anchorX, dirAnchorY);
-            sp.position.set(scrF.x, scrF.y);
-            sp.scale.set(spec.frameScale * f.scale * invDownscale);
-            sp.alpha = f.alpha;
-            this.sortedObjectLayer.addChild(sp);
-          }
+        const drawIdx = faunaDrawQueue.length;
+        faunaDrawQueue.push({
+          tex: frames[fIdx],
+          anchorX: spec.anchorX,
+          anchorY: dirAnchorY,
+          scrX: scrF.x,
+          scrY: scrF.y,
+          scale: spec.frameScale * f.scale * invDownscale,
+          alpha: f.alpha
         });
+        const node = this.renderNodePool.acquire();
+        node.id = `fauna_${fi}_${f.kind}`;
+        node.kind = 'actor';
+        node.nodeKind = 'fauna';
+        node.faunaIndex = drawIdx;
+        node.rxMin = rotF.rx - 0.25;
+        node.rxMax = rotF.rx + 0.25;
+        node.ryMin = rotF.ry - 0.25;
+        node.ryMax = rotF.ry + 0.25;
+        node.zMin = f.z;
+        node.zMax = f.z + (f.kind === 'deer' ? 1.1 : 0.6);
+        node.occludesVision = false;
+        renderables.push(node);
       }
     }
 
-    const sortedNodes = sortEntitiesTopological(renderables);
+    const sortedNodes = sortEntitiesTopological(renderables, this.sortedFrameRenderables);
     // Collect DAG order & screen positions of actors that trigger tall-prop occluding fade (hero + active combatant)
     this.frameOcclusionTargets = [];
     const activeTurnId =
@@ -9712,7 +9888,22 @@ export class IsoSceneView {
       }
     }
     for (let i = 0; i < sortedNodes.length; i++) {
-      sortedNodes[i].render(i, sortedNodes.length, playerDepthBox);
+      const node = sortedNodes[i];
+      if (node.nodeKind === 'prop') {
+        renderPropNode(node, i, sortedNodes.length, playerDepthBox);
+      } else if (node.nodeKind === 'actor') {
+        renderActorNode(node, i, sortedNodes.length);
+      } else if (node.nodeKind === 'fauna') {
+        const fd = faunaDrawQueue[node.faunaIndex];
+        if (fd) {
+          const sp = this.displayPool.sprite(fd.tex);
+          sp.anchor.set(fd.anchorX, fd.anchorY);
+          sp.position.set(fd.scrX, fd.scrY);
+          sp.scale.set(fd.scale);
+          sp.alpha = fd.alpha;
+          this.sortedObjectLayer.addChild(sp);
+        }
+      }
     }
     if (hasBatchedHpBars) {
       this.debugOverlayContainer.addChildAt(batchedHpBarsGfx, 0);
@@ -9721,7 +9912,8 @@ export class IsoSceneView {
 
     // Render Floating Combat Popups (3-tier typography + deterministic anti-overlap stagger)
     if (this.game.combatState.floatingTexts.length > 0) {
-      const popupTileSlots = new Map<string, number>();
+      const popupTileSlots = this.popupTileSlots;
+      popupTileSlots.clear();
       for (const ft of this.game.combatState.floatingTexts) {
         const rotFt = toRotatedContinuous(ft.x, ft.y, mapW, mapH, this.rotation);
         const scrFt = gridToScreen(rotFt.rx, rotFt.ry, ft.z);

@@ -556,11 +556,20 @@ export function generateTilePbrBuffers(
     normalMaterialRGBA
   };
 
+  if (tileCache.size >= 128) {
+    const oldest = tileCache.keys().next().value;
+    if (oldest !== undefined) tileCache.delete(oldest);
+  }
   tileCache.set(key, pair);
   return pair;
 }
 
 const propCache = new Map<string, SynthesizedPbrBufferPair>();
+const MAX_PROCEDURAL_PROP_CACHE = 128;
+
+export function clearProceduralPropCache(): void {
+  propCache.clear();
+}
 
 /**
  * Generates high-detail painterly 2.5D Prop sprites with sculpted bark, layered foliage boughs,
@@ -2573,6 +2582,10 @@ export function generatePropPbrBuffers(
     normalMaterialRGBA
   };
 
+  if (propCache.size >= MAX_PROCEDURAL_PROP_CACHE) {
+    const oldest = propCache.keys().next().value;
+    if (oldest !== undefined) propCache.delete(oldest);
+  }
   propCache.set(key, pair);
   return pair;
 }

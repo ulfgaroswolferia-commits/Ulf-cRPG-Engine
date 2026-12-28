@@ -1137,6 +1137,15 @@ export function generateGlionoxForestTilePbr(
     normalMaterialRGBA
   };
 
+  if (glionoxTileCache.size >= 128) {
+    const oldest = glionoxTileCache.keys().next().value;
+    if (oldest !== undefined) glionoxTileCache.delete(oldest);
+  }
   glionoxTileCache.set(key, pair);
   return pair;
+}
+
+export function clearGlionoxCaches(): void {
+  glionoxPropCache.clear();
+  glionoxTileCache.clear();
 }
