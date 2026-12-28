@@ -563,6 +563,18 @@ export interface AtmosphericUniformExtras {
   contrast?: number;
 }
 
+const DEFAULT_GRADE_TINT: readonly [number, number, number] = [1.0, 1.0, 1.0];
+const DEFAULT_MIST_TINT: readonly [number, number, number] = [0.14, 0.18, 0.24];
+const LIGHT_POS_KEYS: readonly string[] = Array.from(
+  { length: MAX_POST_LIGHTS },
+  (_, i) => `uLight${i}PosRad`
+);
+const LIGHT_COL_KEYS: readonly string[] = Array.from(
+  { length: MAX_POST_LIGHTS },
+  (_, i) => `uLight${i}ColInt`
+);
+const lightSortScratch: ScreenSpacePointLight[] = [];
+
 export function updateAtmosphericFilterUniforms(
   filter: Filter | null,
   ambient: number,
@@ -604,7 +616,7 @@ export function updateAtmosphericFilterUniforms(
     group.uPlayerScreenPos[1] = py;
   }
   group.uNightFogStrength = extras?.nightFogStrength ?? 0.0;
-  const gt = extras?.gradeTint ?? [1.0, 1.0, 1.0];
+  const gt = extras?.gradeTint ?? DEFAULT_GRADE_TINT;
   if (!group.uGradeTint) {
     group.uGradeTint = [gt[0], gt[1], gt[2]];
   } else {
@@ -612,7 +624,7 @@ export function updateAtmosphericFilterUniforms(
     group.uGradeTint[1] = gt[1];
     group.uGradeTint[2] = gt[2];
   }
-  const mt = extras?.mistTint ?? [0.14, 0.18, 0.24];
+  const mt = extras?.mistTint ?? DEFAULT_MIST_TINT;
   if (!group.uMistTint) {
     group.uMistTint = [mt[0], mt[1], mt[2]];
   } else {
@@ -623,31 +635,36 @@ export function updateAtmosphericFilterUniforms(
   group.uSaturation = extras?.saturation ?? 1.06;
   group.uContrast = extras?.contrast ?? 1.0;
 
-  const selectedLights: ScreenSpacePointLight[] =
-    lights.length <= MAX_POST_LIGHTS
-      ? (lights as ScreenSpacePointLight[])
-      : [...lights]
-          .sort((a, b) => {
-            const ax = cameraOffsetX + a.screenX * zoom;
-            const ay = cameraOffsetY + a.screenY * zoom;
-            const bx = cameraOffsetX + b.screenX * zoom;
-            const by = cameraOffsetY + b.screenY * zoom;
-            const da =
-              ((ax - viewportCenterX) * (ax - viewportCenterX) +
-                (ay - viewportCenterY) * (ay - viewportCenterY)) /
-              Math.max(0.25, a.intensity);
-            const db =
-              ((bx - viewportCenterX) * (bx - viewportCenterX) +
-                (by - viewportCenterY) * (by - viewportCenterY)) /
-              Math.max(0.25, b.intensity);
-            return da - db;
-          })
-          .slice(0, MAX_POST_LIGHTS);
+  let selectedLights: ReadonlyArray<ScreenSpacePointLight>;
+  if (lights.length <= MAX_POST_LIGHTS) {
+    selectedLights = lights;
+  } else {
+    lightSortScratch.length = lights.length;
+    for (let i = 0; i < lights.length; i++) {
+      lightSortScratch[i] = lights[i];
+    }
+    lightSortScratch.sort((a, b) => {
+      const ax = cameraOffsetX + a.screenX * zoom;
+      const ay = cameraOffsetY + a.screenY * zoom;
+      const bx = cameraOffsetX + b.screenX * zoom;
+      const by = cameraOffsetY + b.screenY * zoom;
+      const da =
+        ((ax - viewportCenterX) * (ax - viewportCenterX) +
+          (ay - viewportCenterY) * (ay - viewportCenterY)) /
+        Math.max(0.25, a.intensity);
+      const db =
+        ((bx - viewportCenterX) * (bx - viewportCenterX) +
+          (by - viewportCenterY) * (by - viewportCenterY)) /
+        Math.max(0.25, b.intensity);
+      return da - db;
+    });
+    selectedLights = lightSortScratch;
+  }
 
   for (let i = 0; i < MAX_POST_LIGHTS; i++) {
-    const l = selectedLights[i];
-    const posKey = `uLight${i}PosRad`;
-    const colKey = `uLight${i}ColInt`;
+    const l = i < selectedLights.length ? selectedLights[i] : undefined;
+    const posKey = LIGHT_POS_KEYS[i];
+    const colKey = LIGHT_COL_KEYS[i];
     if (l) {
       const canvasX = cameraOffsetX + l.screenX * zoom;
       const canvasY = cameraOffsetY + (l.screenY - 24) * zoom;

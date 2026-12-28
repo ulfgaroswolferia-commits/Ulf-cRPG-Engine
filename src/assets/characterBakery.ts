@@ -1396,6 +1396,19 @@ function drawDetailedHelm(
 }
 
 const bufferCache = new Map<string, BakedCharacterBuffers>();
+const MAX_CHARACTER_BUFFER_CACHE_ENTRIES = 64;
+
+function setCharacterBufferCache(hash: string, value: BakedCharacterBuffers): void {
+  if (bufferCache.has(hash)) {
+    bufferCache.delete(hash);
+  } else if (bufferCache.size >= MAX_CHARACTER_BUFFER_CACHE_ENTRIES) {
+    const oldestKey = bufferCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      bufferCache.delete(oldestKey);
+    }
+  }
+  bufferCache.set(hash, value);
+}
 
 export interface CharacterSpriteSheetBuffer {
   width: number;
@@ -2563,7 +2576,7 @@ export function bakeCharacterBuffers(recipe: CharacterVisualRecipe): BakedCharac
       albedoRGBA,
       normalMaterialRGBA
     };
-    bufferCache.set(hash, wolfResult);
+    setCharacterBufferCache(hash, wolfResult);
     return wolfResult;
   }
 
@@ -2595,7 +2608,7 @@ export function bakeCharacterBuffers(recipe: CharacterVisualRecipe): BakedCharac
         albedoRGBA: flareAlbedo,
         normalMaterialRGBA: flareNormal
       };
-      bufferCache.set(hash, spriteResult);
+      setCharacterBufferCache(hash, spriteResult);
       return spriteResult;
     }
   }
@@ -3444,6 +3457,6 @@ export function bakeCharacterBuffers(recipe: CharacterVisualRecipe): BakedCharac
     normalMaterialRGBA
   };
 
-  bufferCache.set(hash, result);
+  setCharacterBufferCache(hash, result);
   return result;
 }

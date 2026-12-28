@@ -245,6 +245,8 @@ export interface CustomPropSpriteSpec {
 }
 
 const customPropSpriteRegistry: CustomPropSpriteSpec[] = [];
+const customPropSpriteResolveCache = new Map<string, CustomPropSpriteSpec | null>();
+const MAX_PROP_RESOLVE_CACHE = 512;
 
 export function registerCustomPropSprite(spec: CustomPropSpriteSpec): void {
   const existingIdx = customPropSpriteRegistry.findIndex(
@@ -259,10 +261,12 @@ export function registerCustomPropSprite(spec: CustomPropSpriteSpec): void {
   } else {
     customPropSpriteRegistry.push(spec);
   }
+  customPropSpriteResolveCache.clear();
 }
 
 export function clearCustomPropSprites(): void {
   customPropSpriteRegistry.length = 0;
+  customPropSpriteResolveCache.clear();
 }
 
 /**
@@ -385,6 +389,12 @@ export function resolveCustomPropSprite(prop: {
   kind: PropKind;
   isOpen?: boolean;
 }): CustomPropSpriteSpec | null {
+  const cacheKey = `${prop.id ?? ''}|${prop.kind}|${prop.isOpen === undefined ? '' : prop.isOpen ? '1' : '0'}`;
+  const cached = customPropSpriteResolveCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
   const stateMatches = (s: CustomPropSpriteSpec): boolean =>
     s.isOpen === undefined || prop.isOpen === undefined ? s.isOpen === undefined : s.isOpen === prop.isOpen;
   const pickBest = (predicate: (s: CustomPropSpriteSpec) => boolean): CustomPropSpriteSpec | null => {
@@ -399,13 +409,21 @@ export function resolveCustomPropSprite(prop: {
     return customPropSpriteRegistry.find((s) => predicate(s) && s.isOpen === false) ?? null;
   };
 
+  let resolved: CustomPropSpriteSpec | null = null;
   if (prop.id) {
-    const exact = pickBest((s) => s.id === prop.id);
-    if (exact) return exact;
-    const prefix = pickBest((s) => Boolean(s.idPrefix && prop.id!.startsWith(s.idPrefix)));
-    if (prefix) return prefix;
+    resolved =
+      pickBest((s) => s.id === prop.id) ??
+      pickBest((s) => Boolean(s.idPrefix && prop.id!.startsWith(s.idPrefix)));
   }
-  return pickBest((s) => !s.id && !s.idPrefix && s.kind === prop.kind);
+  if (!resolved) {
+    resolved = pickBest((s) => !s.id && !s.idPrefix && s.kind === prop.kind);
+  }
+
+  if (customPropSpriteResolveCache.size >= MAX_PROP_RESOLVE_CACHE) {
+    customPropSpriteResolveCache.clear();
+  }
+  customPropSpriteResolveCache.set(cacheKey, resolved);
+  return resolved;
 }
 
 interface DualPbrTexturePair {
@@ -1563,7 +1581,13 @@ export class IsoSceneView {
   private lastRenderedMapId = '';
   private lastRenderedSceneNonce = -1;
   private cachedFloorTintKey = '';
-  private cachedFloorStaticTintEntries: Array<{ sprite: Sprite; worldX: number; worldY: number }> = [];
+  private cachedFloorStaticTintEntries: Array<{
+    sprite: Sprite;
+    worldX: number;
+    worldY: number;
+    scrX: number;
+    scrY: number;
+  }> = [];
   private lastCursorKey = '';
   private lastHoverActionKey = '';
   public onHoverActionChange?: (
@@ -5020,30 +5044,32 @@ export class IsoSceneView {
   }
 
   private updateParticles(dt: number): void {
+    // Always refresh biome/outdoor profile and cached prop lists on map change (even under prefers-reduced-motion)
+    if (
+      this.cachedParticleMapRef !== this.game.map ||
+      this.cachedParticlePropsLen !== this.game.map.props.length
+    ) {
+      this.cachedParticleMapRef = this.game.map;
+      this.cachedParticlePropsLen = this.game.map.props.length;
+      this.cachedFireProps = this.game.map.props.filter(
+        (p) => p.kind === 'campfire' || p.kind === 'torch_sconce'
+      );
+      this.cachedArcaneProps = this.game.map.props.filter(
+        (p) =>
+          p.kind === 'arcane_crystal' ||
+          p.kind === 'slavic_shrine' ||
+          p.kind === 'runic_altar'
+      );
+      this.cachedTreeProps = this.game.map.props.filter(
+        (p) => p.kind === 'ancient_oak' || p.kind === 'pine_tree'
+      );
+      this.cachedSmokeProps = this.game.map.props.filter((p) => isSmokeEmittingProp(p));
+      this.cachedIsOutdoor = isOutdoorMap(this.game.map);
+      this.cachedBiomeProfile = resolveBiomeAtmosphereProfile(this.game.map);
+    }
+
     // Dedicated continuous painterly chimney & campfire smoke plume emitter
     if (!this.reducedMotion) {
-      if (
-        this.cachedParticleMapRef !== this.game.map ||
-        this.cachedParticlePropsLen !== this.game.map.props.length
-      ) {
-        this.cachedParticleMapRef = this.game.map;
-        this.cachedParticlePropsLen = this.game.map.props.length;
-        this.cachedFireProps = this.game.map.props.filter(
-          (p) => p.kind === 'campfire' || p.kind === 'torch_sconce'
-        );
-        this.cachedArcaneProps = this.game.map.props.filter(
-          (p) =>
-            p.kind === 'arcane_crystal' ||
-            p.kind === 'slavic_shrine' ||
-            p.kind === 'runic_altar'
-        );
-        this.cachedTreeProps = this.game.map.props.filter(
-          (p) => p.kind === 'ancient_oak' || p.kind === 'pine_tree'
-        );
-        this.cachedSmokeProps = this.game.map.props.filter((p) => isSmokeEmittingProp(p));
-        this.cachedIsOutdoor = isOutdoorMap(this.game.map);
-        this.cachedBiomeProfile = resolveBiomeAtmosphereProfile(this.game.map);
-      }
 
       const smokeInterval = this.isMobilePerfProfile ? 0.42 : 0.24;
       this.smokeEmitAcc += dt;
@@ -6864,28 +6890,33 @@ export class IsoSceneView {
 
           // Lapping shoreline foam along land-bordering water edges (Jarnowo harbor, rivers, canals)
           if (wt.shoreMask !== 0) {
+            // Rotate 4-bit cardinal mask (1=N, 2=E, 4=S, 8=W) to match camera rotation
+            const rotMask =
+              this.rotation === 0
+                ? wt.shoreMask
+                : ((wt.shoreMask << this.rotation) | (wt.shoreMask >> (4 - this.rotation))) & 0xf;
             const foamAlpha = (isSewer ? 0.12 : 0.22) * (0.55 + 0.45 * Math.sin(tWater * 1.8 + phase));
             const foamCol = isSewer ? 0xa7f3d0 : 0xf0f9ff;
             const sway = Math.sin(tWater * 1.6 + phase) * 2.0;
-            if (wt.shoreMask & 1) {
+            if (rotMask & 1) {
               waterGfx
                 .moveTo(scrW.x - 2 + sway, scrW.y - 13)
                 .lineTo(scrW.x + 14 + sway, scrW.y - 5)
                 .stroke({ color: foamCol, width: 1.3, alpha: foamAlpha });
             }
-            if (wt.shoreMask & 2) {
+            if (rotMask & 2) {
               waterGfx
                 .moveTo(scrW.x + 14 - sway, scrW.y - 2)
                 .lineTo(scrW.x + 2 - sway, scrW.y + 11)
                 .stroke({ color: foamCol, width: 1.3, alpha: foamAlpha });
             }
-            if (wt.shoreMask & 4) {
+            if (rotMask & 4) {
               waterGfx
                 .moveTo(scrW.x - 14 + sway, scrW.y + 4)
                 .lineTo(scrW.x - 2 + sway, scrW.y + 12)
                 .stroke({ color: foamCol, width: 1.3, alpha: foamAlpha });
             }
-            if (wt.shoreMask & 8) {
+            if (rotMask & 8) {
               waterGfx
                 .moveTo(scrW.x - 14 - sway, scrW.y - 4)
                 .lineTo(scrW.x - 2 - sway, scrW.y - 12)
@@ -7042,9 +7073,7 @@ export class IsoSceneView {
     const floorTintKey = canCacheStaticFloor ? `${uniformFloorAmbientTint}:${fovSig}` : '';
 
     const needsStaticRebuild =
-      !canCacheStaticFloor ||
-      floorStaticKey !== this.cachedFloorStaticKey ||
-      (!usePerPixelFloorLighting && floorTintKey !== this.cachedFloorTintKey);
+      !canCacheStaticFloor || floorStaticKey !== this.cachedFloorStaticKey;
     if (needsStaticRebuild) {
       const prevStaticChildren = this.floorStaticLayer.removeChildren();
       for (const child of prevStaticChildren) {
@@ -7137,7 +7166,13 @@ export class IsoSceneView {
           sprite.tint = tileTint;
           if (canCacheStaticFloor) {
             this.floorStaticLayer.addChild(sprite);
-            this.cachedFloorStaticTintEntries.push({ sprite, worldX: cell.x, worldY: cell.y });
+            this.cachedFloorStaticTintEntries.push({
+              sprite,
+              worldX: cell.x,
+              worldY: cell.y,
+              scrX: scr.x,
+              scrY: scr.y
+            });
           } else {
             this.floorDynamicLayer.addChild(sprite);
           }
@@ -7169,7 +7204,9 @@ export class IsoSceneView {
                   this.cachedFloorStaticTintEntries.push({
                     sprite: trSprite,
                     worldX: cell.x,
-                    worldY: cell.y
+                    worldY: cell.y,
+                    scrX: scr.x,
+                    scrY: scr.y
                   });
                 } else {
                   this.floorDynamicLayer.addChild(trSprite);
@@ -7207,7 +7244,9 @@ export class IsoSceneView {
                   this.cachedFloorStaticTintEntries.push({
                     sprite: mfSprite,
                     worldX: cell.x,
-                    worldY: cell.y
+                    worldY: cell.y,
+                    scrX: scr.x,
+                    scrY: scr.y
                   });
                 } else {
                   this.floorDynamicLayer.addChild(mfSprite);
@@ -7217,31 +7256,46 @@ export class IsoSceneView {
           }
         }
       }
-    } else if (
-      canCacheStaticFloor &&
-      usePerPixelFloorLighting &&
-      floorTintKey !== this.cachedFloorTintKey
-    ) {
+    } else if (canCacheStaticFloor && floorTintKey !== this.cachedFloorTintKey) {
       // Fast in-place tint update on FOV / ambient change without rebuilding sprites
+      // (works for both desktop WebGL postFilter and mobile/non-postFilter profiles).
       this.cachedFloorTintKey = floorTintKey;
       for (let i = 0; i < this.cachedFloorStaticTintEntries.length; i++) {
         const entry = this.cachedFloorStaticTintEntries[i];
         const fovFactor = this.game.fogOfWarEnabled
           ? this.game.fov.getLightFactor(entry.worldX, entry.worldY)
           : 1.0;
-        entry.sprite.tint =
-          fovFactor >= 0.999
-            ? uniformFloorAmbientTint
-            : this.computeRgbTintForScreenPoint(
-                0,
-                0,
-                0,
-                -0.25,
-                0.6,
-                0.15,
-                fovFactor,
-                emptyLights
-              );
+        if (usePerPixelFloorLighting) {
+          entry.sprite.tint =
+            fovFactor >= 0.999
+              ? uniformFloorAmbientTint
+              : this.computeRgbTintForScreenPoint(
+                  0,
+                  0,
+                  0,
+                  -0.25,
+                  0.6,
+                  0.15,
+                  fovFactor,
+                  emptyLights
+                );
+        } else {
+          const baseTint = this.computeRgbTintForScreenPoint(
+            entry.scrX,
+            entry.scrY,
+            0,
+            -0.25,
+            0.6,
+            0.15,
+            fovFactor,
+            screenLights
+          );
+          const mod = getWorldGroundColorMod(entry.worldX, entry.worldY, this.scratchGroundMod);
+          const rMod = Math.min(255, Math.max(0, Math.round(((baseTint >> 16) & 0xff) * mod.r)));
+          const gMod = Math.min(255, Math.max(0, Math.round(((baseTint >> 8) & 0xff) * mod.g)));
+          const bMod = Math.min(255, Math.max(0, Math.round((baseTint & 0xff) * mod.b)));
+          entry.sprite.tint = (rMod << 16) | (gMod << 8) | bMod;
+        }
       }
     }
 
@@ -8148,17 +8202,19 @@ export class IsoSceneView {
                 let sdy = 8;
                 if (screenLights.length > 0) {
                   let nearest = screenLights[0];
-                  let bestD = Infinity;
+                  let bestDSq = Infinity;
                   for (const l of screenLights) {
-                    const d = Math.hypot(scr.x - l.screenX, scr.y - l.screenY);
-                    if (d < bestD) {
-                      bestD = d;
+                    const lx = scr.x - l.screenX;
+                    const ly = scr.y - l.screenY;
+                    const dSq = lx * lx + ly * ly;
+                    if (dSq < bestDSq) {
+                      bestDSq = dSq;
                       nearest = l;
                     }
                   }
                   const dx = scr.x - nearest.screenX;
                   const dy = scr.y - nearest.screenY;
-                  const len = Math.max(1, Math.hypot(dx, dy));
+                  const len = Math.max(1, Math.sqrt(bestDSq));
                   sdx = (dx / len) * 26;
                   sdy = (dy / len) * 13;
                 }
@@ -8991,17 +9047,19 @@ export class IsoSceneView {
               let shadowOffsetY = 4;
               if (screenLights.length > 0) {
                 let nearest = screenLights[0];
-                let bestD = Infinity;
+                let bestDSq = Infinity;
                 for (const l of screenLights) {
-                  const d = Math.hypot(groundScrX - l.screenX, groundScrY - l.screenY);
-                  if (d < bestD) {
-                    bestD = d;
+                  const lx = groundScrX - l.screenX;
+                  const ly = groundScrY - l.screenY;
+                  const dSq = lx * lx + ly * ly;
+                  if (dSq < bestDSq) {
+                    bestDSq = dSq;
                     nearest = l;
                   }
                 }
                 const dx = groundScrX - nearest.screenX;
                 const dy = groundScrY - nearest.screenY;
-                const len = Math.max(1, Math.hypot(dx, dy));
+                const len = Math.max(1, Math.sqrt(bestDSq));
                 shadowOffsetX = (dx / len) * 14;
                 shadowOffsetY = (dy / len) * 7;
               }

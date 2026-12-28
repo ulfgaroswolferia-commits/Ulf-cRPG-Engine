@@ -273,6 +273,19 @@ const BFS_DIRS_8: ReadonlyArray<readonly [number, number]> = [
  * using 8-directional BFS matching `findPathAStar3D` rules (walkability, `|Δz| <= maxStepElevation`,
  * and no diagonal corner-cutting around obstacles).
  */
+let bfsScratchCap = 0;
+let bfsDistScratch = new Int16Array(0);
+let bfsQueueXScratch = new Int16Array(0);
+let bfsQueueYScratch = new Int16Array(0);
+
+function ensureBfsScratch(size: number): void {
+  if (size <= bfsScratchCap) return;
+  bfsScratchCap = size;
+  bfsDistScratch = new Int16Array(size);
+  bfsQueueXScratch = new Int16Array(size);
+  bfsQueueYScratch = new Int16Array(size);
+}
+
 export function computeReachableTilesBfs(
   width: number,
   height: number,
@@ -291,16 +304,22 @@ export function computeReachableTilesBfs(
     return reachable;
   }
 
+  const totalCells = width * height;
+  ensureBfsScratch(totalCells);
+
   const startIdx = startY * width + startX;
-  const dist = new Int16Array(width * height);
-  dist.fill(-1);
+  const dist = bfsDistScratch;
+  dist.fill(-1, 0, totalCells);
   dist[startIdx] = 0;
 
-  const queueX: number[] = [startX];
-  const queueY: number[] = [startY];
+  const queueX = bfsQueueXScratch;
+  const queueY = bfsQueueYScratch;
+  queueX[0] = startX;
+  queueY[0] = startY;
   let head = 0;
+  let tail = 1;
 
-  while (head < queueX.length) {
+  while (head < tail) {
     const cx = queueX[head];
     const cy = queueY[head];
     head++;
@@ -337,8 +356,9 @@ export function computeReachableTilesBfs(
 
       dist[nIdx] = cSteps + 1;
       reachable.add(nIdx);
-      queueX.push(nx);
-      queueY.push(ny);
+      queueX[tail] = nx;
+      queueY[tail] = ny;
+      tail++;
     }
   }
 
@@ -346,6 +366,7 @@ export function computeReachableTilesBfs(
 }
 
 const transitionCache = new Map<string, SynthesizedPbrBufferPair>();
+const MAX_TRANSITION_CACHE_ENTRIES = 256;
 
 function fallbackTerrainRgb(
   terrain: TileTerrainType,
@@ -657,6 +678,12 @@ export function generateTerrainTransitionPbr(
     normalMaterialRGBA
   };
 
+  if (transitionCache.size >= MAX_TRANSITION_CACHE_ENTRIES) {
+    const oldestKey = transitionCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      transitionCache.delete(oldestKey);
+    }
+  }
   transitionCache.set(key, pair);
   return pair;
 }

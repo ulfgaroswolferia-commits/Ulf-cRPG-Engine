@@ -77,6 +77,8 @@ export interface ActorSpriteOrientation {
 }
 
 const customActorSpriteRegistry: CustomActorSpriteSpec[] = [];
+const customActorSpriteResolveCache = new Map<string, CustomActorSpriteSpec | null>();
+const MAX_ACTOR_RESOLVE_CACHE = 512;
 
 export function registerCustomActorSprite(spec: CustomActorSpriteSpec): void {
   const existingIdx = customActorSpriteRegistry.findIndex(
@@ -90,25 +92,41 @@ export function registerCustomActorSprite(spec: CustomActorSpriteSpec): void {
   } else {
     customActorSpriteRegistry.push(spec);
   }
+  customActorSpriteResolveCache.clear();
 }
 
 export function clearCustomActorSprites(): void {
   customActorSpriteRegistry.length = 0;
+  customActorSpriteResolveCache.clear();
 }
 
 export function resolveCustomActorSprite(actor: CustomActorLookup): CustomActorSpriteSpec | null {
+  const cacheKey = `${actor.id}|${actor.name ?? ''}|${actor.title ?? ''}|${actor.isPlayer ? 1 : 0}|${actor.mainHand ?? ''}`;
+  const cached = customActorSpriteResolveCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  let resolved: CustomActorSpriteSpec | null = null;
   const byId = customActorSpriteRegistry.find((s) => s.id && s.id === actor.id);
-  if (byId) return byId;
+  if (byId) {
+    resolved = byId;
+  } else {
+    const byPrefix = customActorSpriteRegistry.find(
+      (s) => s.idPrefix && actor.id.startsWith(s.idPrefix)
+    );
+    if (byPrefix) {
+      resolved = byPrefix;
+    } else {
+      resolved = customActorSpriteRegistry.find((s) => s.matcher && s.matcher(actor)) ?? null;
+    }
+  }
 
-  const byPrefix = customActorSpriteRegistry.find(
-    (s) => s.idPrefix && actor.id.startsWith(s.idPrefix)
-  );
-  if (byPrefix) return byPrefix;
-
-  const byMatcher = customActorSpriteRegistry.find((s) => s.matcher && s.matcher(actor));
-  if (byMatcher) return byMatcher;
-
-  return null;
+  if (customActorSpriteResolveCache.size >= MAX_ACTOR_RESOLVE_CACHE) {
+    customActorSpriteResolveCache.clear();
+  }
+  customActorSpriteResolveCache.set(cacheKey, resolved);
+  return resolved;
 }
 
 /**
