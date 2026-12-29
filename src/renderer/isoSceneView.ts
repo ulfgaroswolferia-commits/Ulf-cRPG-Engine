@@ -1,5 +1,34 @@
 import { determineActionCursor, getCursorCss } from '../ui/cursorManager';
 import {
+  applyEditorToolAtTile as applyEditorToolToGame,
+  clearMapEntities as clearGameMapEntities,
+  exportMapToJson as exportGameMapToJson,
+  fillMapTerrain as fillGameMapTerrain,
+  flattenAllMapElevation as flattenGameMapElevation,
+  importMapFromJson as importGameMapFromJson
+} from '../editor/isoMapEditor';
+import { FrameProfiler } from './frameProfiler';
+import {
+  BASE_BLOCKING_MODAL_SELECTOR,
+  getBlockingModalSelector,
+  getUiOverlaySelector,
+  isExplicitOutdoorMapHint,
+  isFirearmAttacker,
+  registerIsoSceneDomainHooks,
+  resolveActorDecalKind,
+  type GroundDecalKind,
+  type IsoSceneDomainHooks
+} from './isoDomainHooks';
+export {
+  getBlockingModalSelector,
+  getUiOverlaySelector,
+  isFirearmAttacker,
+  registerIsoSceneDomainHooks,
+  resolveActorDecalKind,
+  type GroundDecalKind,
+  type IsoSceneDomainHooks
+};
+import {
   getAmbientCrow3DSpec,
   registerAmbientCrow3DSpec,
   spawnPerchedCrowsForMap,
@@ -192,42 +221,66 @@ export type InspectorToolMode =
 
 export type EditorPropOrientation = '1x1' | '2x1' | '1x2';
 
-export interface PropVisualTransform {
-  scaleX: number;
-  scaleY: number;
-  centerOnFootprint: boolean;
-  offsetY: number;
-  aoScale: number;
-}
-
-export type PropVisualTransformResolver = (
-  prop: Pick<WorldPropEntity, 'kind' | 'sizeX' | 'sizeY' | 'heightZ'>
-) => PropVisualTransform;
-
-const IDENTITY_PROP_VISUAL_TRANSFORM: PropVisualTransform = {
-  scaleX: 1,
-  scaleY: 1,
-  centerOnFootprint: false,
-  offsetY: 0,
-  aoScale: 1
+import {
+  clearCustomPropSprites,
+  keyOutWhiteBackgroundRgba,
+  registerCustomPropSprite,
+  registerPropVisualTransform,
+  resolveCustomPropSprite,
+  resolvePropVisualTransform,
+  type CustomPropSpriteSpec,
+  type PropVisualTransform,
+  type PropVisualTransformResolver
+} from './propSpriteRegistry';
+export {
+  clearCustomPropSprites,
+  keyOutWhiteBackgroundRgba,
+  registerCustomPropSprite,
+  registerPropVisualTransform,
+  resolveCustomPropSprite,
+  resolvePropVisualTransform,
+  type CustomPropSpriteSpec,
+  type PropVisualTransform,
+  type PropVisualTransformResolver
 };
+import {
+  clampCameraOffsetToMapBounds,
+  classifyCombatTargetLine,
+  computeAtmosphericShaderParams,
+  computeProjectileArcPoint,
+  doesPropSpriteOccludeActor,
+  getCombatShockwavePalette,
+  getTelegraphThreatTiles,
+  getTelegraphVisualStyle,
+  isAnimatedWaterTerrain,
+  isOutdoorMap,
+  isPropHighlightableOnAlt,
+  isScreenPointOutsideCameraDeadzone,
+  isSmokeEmittingProp,
+  isSoftFootprintTerrain,
+  isTallOccludablePropKind,
+  resolveCombatAttackVfxKind,
+  shouldSpawnAmbientRavens,
+  shouldSpawnNocturnalMoths,
+  stepOcclusionAlpha,
+  type AmbientTimeOfDay,
+  type CombatAttackVfxKind,
+  type CombatEnemyHoverPreview,
+  type CombatHudActionPreview,
+  type CombatMoveTilePreview,
+  type CombatShockwaveKind,
+  type CombatShockwavePalette,
+  type TelegraphVisualStyle
+} from './isoSceneHelpers';
+export * from './isoSceneHelpers';
+import { FrameDisplayPool, rgbaBufferToTexture } from './frameDisplayPool';
+import {
+  buildScreenSpaceLightsForScene,
+  computeRgbTintForPoint,
+  computeTallPropShadowOffset
+} from './isoLightingPass';
 
-let customPropVisualTransformResolver: PropVisualTransformResolver | null = null;
-
-export function registerPropVisualTransform(resolver: PropVisualTransformResolver | null): void {
-  customPropVisualTransformResolver = resolver;
-}
-
-export function resolvePropVisualTransform(
-  prop: Pick<WorldPropEntity, 'kind' | 'sizeX' | 'sizeY' | 'heightZ'>
-): PropVisualTransform {
-  return customPropVisualTransformResolver
-    ? customPropVisualTransformResolver(prop)
-    : IDENTITY_PROP_VISUAL_TRANSFORM;
-}
-
-export const BLOCKING_MODAL_SELECTOR =
-  '.character-backdrop, .credits-modal-backdrop, .dialogue-backdrop, .combat-confirm-backdrop, .combat-report-modal-backdrop, .item-details-backdrop, .ostrze-overlay, .ostrze-mobile-drawer-backdrop.is-open';
+export const BLOCKING_MODAL_SELECTOR = BASE_BLOCKING_MODAL_SELECTOR;
 
 export {
   clearCustomActorSprites,
@@ -239,202 +292,6 @@ export {
   type CustomActorSpriteSpec
 };
 
-export interface CustomPropSpriteSpec {
-  id?: string;
-  idPrefix?: string;
-  kind?: PropKind;
-  /** Optional open/closed state filter (e.g. closed vs open chest). Undefined matches any state. */
-  isOpen?: boolean;
-  url: string;
-  anchorX?: number;
-  anchorY?: number;
-  targetWidthPx?: number;
-  keyOutWhiteBackground?: boolean;
-  /** Deterministic horizontal mirror on odd prop variants (ideal for trees & cliffs). */
-  allowMirrorX?: boolean;
-}
-
-const customPropSpriteRegistry: CustomPropSpriteSpec[] = [];
-const customPropSpriteResolveCache = new Map<string, CustomPropSpriteSpec | null>();
-const MAX_PROP_RESOLVE_CACHE = 512;
-
-export function registerCustomPropSprite(spec: CustomPropSpriteSpec): void {
-  const existingIdx = customPropSpriteRegistry.findIndex(
-    (s) =>
-      s.isOpen === spec.isOpen &&
-      ((spec.id && s.id === spec.id) ||
-        (spec.idPrefix && s.idPrefix === spec.idPrefix) ||
-        (!spec.id && !spec.idPrefix && spec.kind && s.kind === spec.kind))
-  );
-  if (existingIdx >= 0) {
-    customPropSpriteRegistry[existingIdx] = spec;
-  } else {
-    customPropSpriteRegistry.push(spec);
-  }
-  customPropSpriteResolveCache.clear();
-}
-
-export function clearCustomPropSprites(): void {
-  customPropSpriteRegistry.length = 0;
-  customPropSpriteResolveCache.clear();
-}
-
-/**
- * Removes solid white backgrounds (both border-connected and enclosed interior pockets)
- * from RGBA pixel buffers and defringes 1px white JPEG halos around dark outlines while
- * preserving warm/tinted bright highlights (e.g. candle flames, cream canvas, pale bark).
- */
-export function keyOutWhiteBackgroundRgba(
-  px: Uint8ClampedArray,
-  width: number,
-  height: number
-): void {
-  const total = width * height;
-  const visited = new Uint8Array(total);
-  const queue = new Int32Array(total);
-  let head = 0;
-  let tail = 0;
-
-  const isBgLike = (idx4: number): boolean => {
-    const a = px[idx4 + 3];
-    if (a < 20) return true;
-    const r = px[idx4];
-    const g = px[idx4 + 1];
-    const b = px[idx4 + 2];
-    const mn = r < g ? (r < b ? r : b) : g < b ? g : b;
-    const mx = r > g ? (r > b ? r : b) : g > b ? g : b;
-    return mn >= 216 && mx - mn <= 18;
-  };
-
-  const isPureWhiteSeed = (idx4: number): boolean => {
-    const a = px[idx4 + 3];
-    if (a < 20) return false;
-    const r = px[idx4];
-    const g = px[idx4 + 1];
-    const b = px[idx4 + 2];
-    const mn = r < g ? (r < b ? r : b) : g < b ? g : b;
-    const mx = r > g ? (r > b ? r : b) : g > b ? g : b;
-    return mn >= 222 && mx - mn <= 15;
-  };
-
-  const pushIfBg = (x: number, y: number): void => {
-    const p = y * width + x;
-    if (visited[p]) return;
-    if (isBgLike(p * 4)) {
-      visited[p] = 1;
-      queue[tail++] = p;
-    }
-  };
-
-  const drainQueue = (): void => {
-    while (head < tail) {
-      const p = queue[head++];
-      px[p * 4 + 3] = 0;
-      const x = p % width;
-      const y = (p - x) / width;
-      if (x > 0) pushIfBg(x - 1, y);
-      if (x < width - 1) pushIfBg(x + 1, y);
-      if (y > 0) pushIfBg(x, y - 1);
-      if (y < height - 1) pushIfBg(x, y + 1);
-    }
-  };
-
-  // Pass 1: Border-connected white background flood-fill
-  for (let x = 0; x < width; x++) {
-    pushIfBg(x, 0);
-    pushIfBg(x, height - 1);
-  }
-  for (let y = 0; y < height; y++) {
-    pushIfBg(0, y);
-    pushIfBg(width - 1, y);
-  }
-  drainQueue();
-
-  // Pass 2: Enclosed pure-white background pockets (e.g. between rafters, wheel spokes, branches)
-  for (let p = 0; p < total; p++) {
-    if (visited[p]) continue;
-    if (isPureWhiteSeed(p * 4)) {
-      visited[p] = 1;
-      queue[tail++] = p;
-      drainQueue();
-    }
-  }
-
-  // Pass 3: Soft 1px white-halo defringing on silhouette edges adjacent to keyed-out background
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const p = y * width + x;
-      if (visited[p]) continue;
-      const touchesBg =
-        (x > 0 && visited[p - 1] === 1) ||
-        (x < width - 1 && visited[p + 1] === 1) ||
-        (y > 0 && visited[p - width] === 1) ||
-        (y < height - 1 && visited[p + width] === 1);
-      if (!touchesBg) continue;
-
-      const i4 = p * 4;
-      const r = px[i4];
-      const g = px[i4 + 1];
-      const b = px[i4 + 2];
-      const mn = r < g ? (r < b ? r : b) : g < b ? g : b;
-      const mx = r > g ? (r > b ? r : b) : g > b ? g : b;
-      if (mn >= 115 && mx - mn <= 32) {
-        const lum = r * 0.299 + g * 0.587 + b * 0.114;
-        const alpha = Math.max(0, Math.min(1, (232 - lum) / 117));
-        if (alpha <= 0.06) {
-          px[i4 + 3] = 0;
-        } else {
-          px[i4] = Math.max(0, Math.min(255, Math.round((r - 255 * (1 - alpha)) / alpha)));
-          px[i4 + 1] = Math.max(0, Math.min(255, Math.round((g - 255 * (1 - alpha)) / alpha)));
-          px[i4 + 2] = Math.max(0, Math.min(255, Math.round((b - 255 * (1 - alpha)) / alpha)));
-          px[i4 + 3] = Math.round(px[i4 + 3] * alpha);
-        }
-      }
-    }
-  }
-}
-
-export function resolveCustomPropSprite(prop: {
-  id?: string;
-  kind: PropKind;
-  isOpen?: boolean;
-}): CustomPropSpriteSpec | null {
-  const cacheKey = `${prop.id ?? ''}|${prop.kind}|${prop.isOpen === undefined ? '' : prop.isOpen ? '1' : '0'}`;
-  const cached = customPropSpriteResolveCache.get(cacheKey);
-  if (cached !== undefined) {
-    return cached;
-  }
-
-  const stateMatches = (s: CustomPropSpriteSpec): boolean =>
-    s.isOpen === undefined || prop.isOpen === undefined ? s.isOpen === undefined : s.isOpen === prop.isOpen;
-  const pickBest = (predicate: (s: CustomPropSpriteSpec) => boolean): CustomPropSpriteSpec | null => {
-    if (prop.isOpen !== undefined) {
-      const exactState = customPropSpriteRegistry.find(
-        (s) => predicate(s) && s.isOpen === prop.isOpen
-      );
-      if (exactState) return exactState;
-    }
-    const anyState = customPropSpriteRegistry.find((s) => predicate(s) && stateMatches(s));
-    if (anyState) return anyState;
-    return customPropSpriteRegistry.find((s) => predicate(s) && s.isOpen === false) ?? null;
-  };
-
-  let resolved: CustomPropSpriteSpec | null = null;
-  if (prop.id) {
-    resolved =
-      pickBest((s) => s.id === prop.id) ??
-      pickBest((s) => Boolean(s.idPrefix && prop.id!.startsWith(s.idPrefix)));
-  }
-  if (!resolved) {
-    resolved = pickBest((s) => !s.id && !s.idPrefix && s.kind === prop.kind);
-  }
-
-  if (customPropSpriteResolveCache.size >= MAX_PROP_RESOLVE_CACHE) {
-    customPropSpriteResolveCache.clear();
-  }
-  customPropSpriteResolveCache.set(cacheKey, resolved);
-  return resolved;
-}
 
 interface DualPbrTexturePair {
   albedo: Texture;
@@ -456,603 +313,6 @@ interface CharacterDualFrameTextures {
   anchorY: number;
 }
 
-export type AmbientTimeOfDay = 'swit' | 'dzien' | 'zmierzch' | 'noc';
-
-/**
- * Computes grid tiles threatened by a telegraphed enemy combat intent so the 2.5D
- * battlefield can render pulsing crimson-amber danger zones before the enemy strikes.
- */
-export interface TelegraphVisualStyle {
-  fillColor: number;
-  strokeColor: number;
-  ringColor: number;
-}
-
-/**
- * Resolves elemental/tactical color palette for boss telegraph ground danger zones.
- */
-export function getTelegraphVisualStyle(intent: string): TelegraphVisualStyle {
-  if (intent === 'bog_surge') {
-    return { fillColor: 0x16a34a, strokeColor: 0x84cc16, ringColor: 0x4ade80 };
-  }
-  if (intent === 'astral_rift' || intent === 'terror_howl') {
-    return { fillColor: 0x7c3aed, strokeColor: 0x38bdf8, ringColor: 0xa855f7 };
-  }
-  if (intent === 'rally_order') {
-    return { fillColor: 0xd97706, strokeColor: 0xfde047, ringColor: 0xf59e0b };
-  }
-  return { fillColor: 0xdc2626, strokeColor: 0xf59e0b, ringColor: 0xff3b30 };
-}
-
-/**
- * Returns true if the attacking actor uses a black-powder firearm (musket, arquebus, pistol)
- * rather than a bow/crossbow, triggering muzzle flash + black-powder smoke + tracer VFX.
- */
-export function isFirearmAttacker(attacker: {
-  id?: string;
-  name?: string;
-  mainHand?: string | null;
-}): boolean {
-  const text = `${attacker.id ?? ''} ${attacker.name ?? ''} ${attacker.mainHand ?? ''}`.toLowerCase();
-  return /muszkiet|rusznic|pistolet|garlacz|garłacz|arkebuz|strzelec|setnik_hauk|hauk|firearm|musket/.test(
-    text
-  );
-}
-
-export type CombatShockwaveKind = 'synergy' | 'guard_break' | 'execution';
-
-export interface CombatShockwavePalette {
-  ringColor: number;
-  innerColor: number;
-  particleColors: readonly number[];
-  maxRadiusPx: number;
-  durationSec: number;
-}
-
-export function getCombatShockwavePalette(kind: CombatShockwaveKind): CombatShockwavePalette {
-  if (kind === 'guard_break') {
-    return {
-      ringColor: 0x38bdf8,
-      innerColor: 0xe0f2fe,
-      particleColors: [0x7dd3fc, 0x38bdf8, 0xe2e8f0],
-      maxRadiusPx: 50,
-      durationSec: 0.38
-    };
-  }
-  if (kind === 'execution') {
-    return {
-      ringColor: 0xef4444,
-      innerColor: 0xfca5a5,
-      particleColors: [0xef4444, 0xf97316, 0xfef08a],
-      maxRadiusPx: 64,
-      durationSec: 0.48
-    };
-  }
-  return {
-    ringColor: 0xf59e0b,
-    innerColor: 0xfef08a,
-    particleColors: [0xfde047, 0xf59e0b, 0xfffbeb],
-    maxRadiusPx: 54,
-    durationSec: 0.42
-  };
-}
-
-export function getTelegraphThreatTiles(
-  originX: number,
-  originY: number,
-  intent: string,
-  mapW: number,
-  mapH: number
-): Array<{ x: number; y: number }> {
-  const tiles: Array<{ x: number; y: number }> = [];
-  const radius =
-    intent === 'predator_leap'
-      ? 3
-      : intent === 'terror_howl' || intent === 'bog_surge' || intent === 'astral_rift'
-        ? 2
-        : 1;
-  for (let dy = -radius; dy <= radius; dy++) {
-    for (let dx = -radius; dx <= radius; dx++) {
-      if (dx === 0 && dy === 0) continue;
-      if (radius >= 2 && Math.abs(dx) + Math.abs(dy) > radius) continue;
-      const nx = originX + dx;
-      const ny = originY + dy;
-      if (nx >= 0 && nx < mapW && ny >= 0 && ny < mapH) {
-        tiles.push({ x: nx, y: ny });
-      }
-    }
-  }
-  return tiles;
-}
-
-/**
- * Classifies whether a WorldMap is an outdoor environment (grass/dirt/mud/water or trees)
- * vs an indoor/underground dungeon/crypt, so ambient leaves, fireflies, and dawn mist
- * never appear inside mines or crypts.
- */
-const EXPLICIT_OUTDOOR_MAP_HINTS = [
-  'wir_lysa_skala',
-  'wir na łysej skale',
-  'przystan_jarnowo',
-  'przystań jarnowo',
-  'stocznia',
-  'wrakowisko',
-  'wraki floty',
-  'rafy wraków',
-  'plac_wiece',
-  'brama_wschodnia',
-  'ulfgrod',
-  'oboz_',
-  'obóz '
-];
-
-const OUTDOOR_STRUCTURE_PROPS: ReadonlySet<PropKind> = new Set<PropKind>([
-  'ancient_oak',
-  'pine_tree',
-  'dead_tree',
-  'slavic_cottage',
-  'watchtower',
-  'ranger_tent',
-  'market_stall',
-  'slavic_well',
-  'travel_signpost'
-]);
-
-export function clampCameraOffsetToMapBounds(
-  cameraOffsetX: number,
-  cameraOffsetY: number,
-  mapWidth: number,
-  mapHeight: number,
-  maxElevation: number,
-  rotation: CameraRotation,
-  zoom: number,
-  viewportW: number,
-  viewportH: number
-): { x: number; y: number } {
-  const { width: rotW, height: rotH } = getRotatedDimensions(mapWidth, mapHeight, rotation);
-  const top = gridToScreen(0, 0, maxElevation);
-  const bottom = gridToScreen(rotW, rotH, 0);
-  const left = gridToScreen(0, rotH, 0);
-  const right = gridToScreen(rotW, 0, 0);
-
-  const safeZoom = Math.max(0.25, zoom);
-  const padX = Math.max(220, viewportW * 0.22);
-  const padY = Math.max(180, viewportH * 0.22);
-
-  const minOffsetX = viewportW * 0.5 - (right.x * safeZoom + padX);
-  const maxOffsetX = viewportW * 0.5 - (left.x * safeZoom - padX);
-  const minOffsetY = viewportH * 0.5 - (bottom.y * safeZoom + padY);
-  const maxOffsetY = viewportH * 0.5 - (top.y * safeZoom - padY);
-
-  const clampedX =
-    minOffsetX <= maxOffsetX
-      ? Math.max(minOffsetX, Math.min(maxOffsetX, cameraOffsetX))
-      : (minOffsetX + maxOffsetX) * 0.5;
-  const clampedY =
-    minOffsetY <= maxOffsetY
-      ? Math.max(minOffsetY, Math.min(maxOffsetY, cameraOffsetY))
-      : (minOffsetY + maxOffsetY) * 0.5;
-
-  return { x: clampedX, y: clampedY };
-}
-
-export function isOutdoorMap(map: {
-  id?: string;
-  name?: string;
-  width: number;
-  height: number;
-  tiles: { terrain: TileTerrainType }[][];
-  props: { kind: PropKind }[];
-}): boolean {
-  const idAndName = `${map.id ?? ''} ${map.name ?? ''}`.toLowerCase();
-  if (idAndName.trim() && EXPLICIT_OUTDOOR_MAP_HINTS.some((hint) => idAndName.includes(hint))) {
-    return true;
-  }
-  if (map.props.some((p) => OUTDOOR_STRUCTURE_PROPS.has(p.kind))) {
-    return true;
-  }
-  let outdoorCount = 0;
-  let totalCount = 0;
-  for (let y = 0; y < map.height; y++) {
-    const row = map.tiles[y];
-    if (!row) continue;
-    for (let x = 0; x < map.width; x++) {
-      const tile = row[x];
-      if (!tile) continue;
-      totalCount++;
-      if (
-        tile.terrain === 'forest_grass' ||
-        tile.terrain === 'dirt_path' ||
-        tile.terrain === 'forest_soil' ||
-        tile.terrain === 'abyss_water' ||
-        tile.terrain === 'ash_glass' ||
-        tile.terrain === 'crater_metal' ||
-        tile.terrain === 'war_mud' ||
-        tile.terrain === 'scorched_earth' ||
-        tile.terrain === 'capital_cobble' ||
-        tile.terrain === 'coastal_sand' ||
-        tile.terrain === 'black_glass'
-      ) {
-        outdoorCount++;
-      }
-    }
-  }
-  return totalCount > 0 && outdoorCount / totalCount >= 0.2;
-}
-
-const TALL_OCCLUDABLE_PROP_KINDS: ReadonlySet<PropKind> = new Set<PropKind>([
-  'wall_block',
-  'pillar',
-  'pine_tree',
-  'ancient_oak',
-  'dead_tree',
-  'ranger_tent',
-  'slavic_cottage',
-  'market_stall',
-  'slavic_shrine',
-  'slavic_well',
-  'watchtower',
-  'rock_cliff',
-  'dungeon_support',
-  'dungeon_column',
-  'school_banner'
-]);
-
-/**
- * Returns true if the prop kind is tall enough to meaningfully occlude an actor behind it
- * (trees, buildings, gates, towers, pillars, cliffs, wagons, tents).
- */
-export function isTallOccludablePropKind(kind: PropKind): boolean {
-  return TALL_OCCLUDABLE_PROP_KINDS.has(kind);
-}
-
-/**
- * Returns true if the prop emits soft hearth/chimney smoke or steam
- * (cottages, taverns, smithies, lit campfires, and Act III–V industrial/smoldering landmarks).
- */
-export function isSmokeEmittingProp(prop: { id?: string; kind: PropKind; isOpen?: boolean }): boolean {
-  if (prop.kind === 'slavic_cottage') return true;
-  if (prop.kind === 'campfire') return prop.isOpen !== false;
-  if (prop.id && /^(kuz_kowadlo|rl_kadlub|obs_altar_kuznia|wr_szpital)$/i.test(prop.id)) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Returns true for water terrains that should receive animated surface ripples,
- * shoreline foam, and warm light reflections.
- */
-export function isAnimatedWaterTerrain(terrain: TileTerrainType | undefined): boolean {
-  return terrain === 'abyss_water' || terrain === 'sewer_water';
-}
-
-/**
- * Returns true when walking over this terrain leaves subtle fading footprints
- * (mud, sand, ash/glass dust, scorched earth, forest soil, or rain-soaked dirt/grass).
- */
-export function isSoftFootprintTerrain(
-  terrain: TileTerrainType | undefined,
-  weather: WeatherMode
-): boolean {
-  if (!terrain) return false;
-  if (
-    terrain === 'war_mud' ||
-    terrain === 'coastal_sand' ||
-    terrain === 'ash_glass' ||
-    terrain === 'scorched_earth' ||
-    terrain === 'forest_soil'
-  ) {
-    return true;
-  }
-  if (weather === 'rain' && (terrain === 'dirt_path' || terrain === 'forest_grass')) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Returns true when gliding dark ravens/birds should cross outdoor skies (dawn/day/dusk, non-stormy).
- */
-export function shouldSpawnAmbientRavens(
-  isOutdoor: boolean,
-  timeOfDay: AmbientTimeOfDay,
-  weather: WeatherMode
-): boolean {
-  if (!isOutdoor) return false;
-  if (timeOfDay === 'noc') return false;
-  return weather !== 'rain' && weather !== 'spark_storm';
-}
-
-/**
- * Returns true when nocturnal moths should flutter around lit campfires, torches, and lanterns.
- */
-export function shouldSpawnNocturnalMoths(
-  timeOfDay: AmbientTimeOfDay,
-  weather: WeatherMode
-): boolean {
-  if (weather === 'rain') return false;
-  return timeOfDay === 'noc' || timeOfDay === 'zmierzch';
-}
-
-export interface CombatTargetLineVisual {
-  tone: 'clear' | 'warning' | 'blocked';
-  color: number;
-  label: string;
-}
-
-export interface CombatMoveTilePreview {
-  apCost: number;
-  remainingAp: number;
-  canAffordMove: boolean;
-  canAttackAfterMove: boolean;
-  reachableEnemyIds: string[];
-  contextIcons: string[];
-  summaryLabel: string;
-  tone: 'attack_ok' | 'move_only' | 'cannot_afford';
-}
-
-export interface CombatEnemyHoverPreview {
-  inRange: boolean;
-  canAfford: boolean;
-  approachTile: { x: number; y: number } | null;
-  canApproachAndAttack: boolean;
-  badgeText: string;
-  tone: 'ready' | 'approach_attack' | 'approach_only' | 'blocked';
-}
-
-export type CombatHudActionPreview =
-  | {
-      kind: 'attack_mode';
-      mode: CombatAttackMode;
-      targetId: string;
-    }
-  | {
-      kind: 'maneuver';
-      targetId: string;
-      label: string;
-      apCost: number;
-      inRange: boolean;
-      canUse: boolean;
-      secondaryTargetId?: string | null;
-      knockbackTile?: { x: number; y: number } | null;
-      badgeText: string;
-    }
-  | {
-      kind: 'barrel';
-      barrelId: string;
-      barrelX: number;
-      barrelY: number;
-      radiusTiles: number;
-      affectedEnemyIds: string[];
-      affectedAllyIds: string[];
-      playerAffected: boolean;
-    };
-
-/**
- * Pure tactical targeting line classification for 2.5D combat hover preview.
- */
-export function classifyCombatTargetLine(params: {
-  inRange: boolean;
-  hasEnoughAp: boolean;
-  hasCover: boolean;
-  isRanged: boolean;
-  flankingActive: boolean;
-}): CombatTargetLineVisual {
-  if (!params.inRange) {
-    return { tone: 'blocked', color: 0xff453a, label: 'Poza zasięgiem' };
-  }
-  if (!params.hasEnoughAp) {
-    return { tone: 'blocked', color: 0xff453a, label: 'Za mało PA' };
-  }
-  if (params.isRanged && params.hasCover) {
-    return { tone: 'warning', color: 0xf59e0b, label: 'Osłona (-20%)' };
-  }
-  if (params.flankingActive) {
-    return { tone: 'clear', color: 0xfacc15, label: 'Flanka (+15%)' };
-  }
-  return { tone: 'clear', color: 0x34d399, label: 'Czysty zasięg' };
-}
-
-const ALT_HIGHLIGHT_PROP_KINDS: ReadonlySet<PropKind> = new Set<PropKind>([
-  'chest',
-  'ground_loot',
-  'slavic_well',
-  'slavic_shrine',
-  'runic_altar',
-  'sarcophagus',
-  'door',
-  'market_stall',
-  'wildflower_patch',
-  'berry_bush',
-  'training_dummy',
-  'arcane_crystal',
-  'travel_signpost',
-  'campfire',
-  'exit_path'
-]);
-
-/**
- * Returns true if the prop should be highlighted with a golden ground halo and label
- * when the player holds [Alt] (classic Baldur's Gate / Pillars of Eternity ergonomics).
- */
-export function isPropHighlightableOnAlt(prop: {
-  interactive?: boolean;
-  kind: PropKind;
-  isOpen?: boolean;
-}): boolean {
-  if (prop.kind === 'ground_loot' && prop.isOpen) return false;
-  return Boolean(prop.interactive) || ALT_HIGHLIGHT_PROP_KINDS.has(prop.kind);
-}
-
-/**
- * Screen-space occlusion check: returns true only when a prop is drawn in front of the actor
- * (propOrderIndex > actorOrderIndex in topological DAG order) AND its sprite bounds overlap
- * the actor's vertical body silhouette.
- */
-export function doesPropSpriteOccludeActor(
-  propRect: { left: number; right: number; top: number; bottom: number },
-  actorScreen: { x: number; y: number },
-  propOrderIndex: number,
-  actorOrderIndex: number
-): boolean {
-  if (propOrderIndex <= actorOrderIndex) return false;
-  const actorLeft = actorScreen.x - 16;
-  const actorRight = actorScreen.x + 16;
-  const actorTop = actorScreen.y - 68;
-  const actorBottom = actorScreen.y - 6;
-  return (
-    propRect.left < actorRight &&
-    propRect.right > actorLeft &&
-    propRect.top < actorBottom &&
-    propRect.bottom > actorTop
-  );
-}
-
-/**
- * Smooth frame-rate independent alpha transition for tall-prop occlusion fade.
- */
-export function stepOcclusionAlpha(
-  currentAlpha: number,
-  occluded: boolean,
-  dt: number,
-  occludedAlpha = 0.36
-): number {
-  const target = occluded ? occludedAlpha : 1.0;
-  if (Math.abs(target - currentAlpha) < 0.005) return target;
-  const lerp = 1.0 - Math.exp(-10.0 * Math.max(0.001, dt));
-  return currentAlpha + (target - currentAlpha) * lerp;
-}
-
-/**
- * Returns true if a screen-space point falls outside the comfortable central deadzone
- * of the viewport (used to decide whether combat camera should pan toward an active enemy).
- */
-export function isScreenPointOutsideCameraDeadzone(
-  screenX: number,
-  screenY: number,
-  viewportW: number,
-  viewportH: number
-): boolean {
-  const cx = viewportW * 0.5;
-  const cy = viewportH * 0.53;
-  return Math.abs(screenX - cx) > viewportW * 0.28 || Math.abs(screenY - cy) > viewportH * 0.25;
-}
-
-export type CombatAttackVfxKind = 'slash' | 'thrust' | 'claw' | 'projectile';
-export type GroundDecalKind = 'blood' | 'ichor' | 'ash' | 'footprint' | 'scorch' | 'glass_crack';
-
-/**
- * Determines the weapon/creature attack VFX style from attacker equipment, creature type, and distance.
- */
-export function resolveCombatAttackVfxKind(
-  attacker: { id?: string; name?: string; mainHand?: string | null; x: number; y: number },
-  target: { x: number; y: number }
-): CombatAttackVfxKind {
-  const weapon = (attacker.mainHand ?? '').toLowerCase();
-  const dist = Math.hypot(target.x - attacker.x, target.y - attacker.y);
-  if (/bow|kusza|luk|łuk|sling/.test(weapon) || dist > 1.85) {
-    return 'projectile';
-  }
-  if (/staff|spear|wloczn|włóczn|pike|halberd/.test(weapon)) {
-    return 'thrust';
-  }
-  const identity = `${attacker.id ?? ''} ${attacker.name ?? ''}`.toLowerCase();
-  if (/wilk|basior|pies|ogar|dzik|odyniec|zmija|żmij|utopiec|skrzat|biesek/.test(identity)) {
-    return 'claw';
-  }
-  return 'slash';
-}
-
-/**
- * Selects grounded dark-Slavic battle decal type for an actor (blood, swamp ichor, spectral ash,
- * or shattered star-glass for Act III/VI astral constructs).
- */
-export function resolveActorDecalKind(actor: { id?: string; name?: string }): GroundDecalKind {
-  const identity = `${actor.id ?? ''} ${actor.name ?? ''}`.toLowerCase();
-  if (/pełnomocnik|pelnomocnik|strażnik.*szkł|straznik.*szkl|sługa wiru|sluga wiru|kustosz|szeptacz|istot/.test(identity)) {
-    return 'glass_crack';
-  }
-  if (/upior|upiór|zmora|zjawa|widmo|blednik|błędnik|ognik/.test(identity)) {
-    return 'ash';
-  }
-  if (/utopiec|topielec|wodnik|zmija|żmij/.test(identity)) {
-    return 'ichor';
-  }
-  return 'blood';
-}
-
-/**
- * Computes screen-space position and tangent angle along a subtle ballistic arrow arc.
- */
-export function computeProjectileArcPoint(
-  startX: number,
-  startY: number,
-  endX: number,
-  endY: number,
-  progress: number,
-  arcHeightPx = 18
-): { x: number; y: number; angle: number } {
-  const t = Math.max(0, Math.min(1, progress));
-  const x = startX + (endX - startX) * t;
-  const linearY = startY + (endY - startY) * t;
-  const y = linearY - 4 * arcHeightPx * t * (1 - t);
-  const dx = endX - startX;
-  const dy = (endY - startY) - 4 * arcHeightPx * (1 - 2 * t);
-  return { x, y, angle: Math.atan2(dy, dx) };
-}
-
-/**
- * Pure mapping from active weather, indoor/outdoor biome, swamp presence, and ambient light
- * to atmospheric post-filter uniforms (mist density, drifting cloud shadows, god-rays, flashes).
- */
-export function computeAtmosphericShaderParams(opts: {
-  weather: WeatherMode;
-  isOutdoor: boolean;
-  isSwamp: boolean;
-  ambient: number;
-  lightningFlash: number;
-}): {
-  mistDensity: number;
-  cloudShadowStrength: number;
-  godRayStrength: number;
-  lightningFlash: number;
-  lightningWarm: number;
-} {
-  if (!opts.isOutdoor) {
-    return {
-      mistDensity: 0.03,
-      cloudShadowStrength: 0.0,
-      godRayStrength: 0.0,
-      lightningFlash: 0.0,
-      lightningWarm: 0.0
-    };
-  }
-  const mistBase = opts.isSwamp ? 0.068 : 0.035;
-  const mistDensity =
-    opts.weather === 'fog'
-      ? Math.max(0.095, mistBase + 0.035)
-      : opts.weather === 'rain'
-        ? Math.max(0.058, mistBase + 0.015)
-        : mistBase;
-  const isDayOrDawn = opts.ambient >= 0.48;
-  const cloudShadowStrength =
-    opts.weather === 'clear' && isDayOrDawn ? 0.07 : opts.weather === 'fog' && isDayOrDawn ? 0.035 : 0.0;
-  const godRayStrength =
-    opts.weather === 'clear' && opts.ambient >= 0.52 ? 0.055 : 0.0;
-  const lightningFlash =
-    opts.weather === 'rain' || opts.weather === 'spark_storm'
-      ? Math.max(0, Math.min(0.18, opts.lightningFlash))
-      : 0.0;
-  const lightningWarm = opts.weather === 'spark_storm' ? 1.0 : 0.0;
-  return {
-    mistDensity,
-    cloudShadowStrength,
-    godRayStrength,
-    lightningFlash,
-    lightningWarm
-  };
-}
 
 interface FloatingParticle {
   x: number;
@@ -1147,150 +407,6 @@ interface ShockwaveRingVfx {
   color: number;
 }
 
-function rgbaBufferToTexture(
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number
-): Texture {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const imgData = new ImageData(new Uint8ClampedArray(rgba), width, height);
-    ctx.putImageData(imgData, 0, 0);
-  }
-  const tex = Texture.from(canvas);
-  tex.source.scaleMode = 'linear';
-  return tex;
-}
-
-/**
- * Per-frame display-object pool. The scene is redrawn every ticker frame, so instead of
- * allocating (and leaking) thousands of Sprites / Graphics / Text objects per second we
- * recycle them. Text objects are cached by (style + content) because re-rasterizing text
- * into a canvas and uploading it to the GPU every frame is the most expensive operation.
- */
-class FrameDisplayPool {
-  private readonly sprites: Sprite[] = [];
-  private spriteCursor = 0;
-  private readonly graphicsList: Graphics[] = [];
-  private graphicsCursor = 0;
-  private readonly texts = new Map<string, { text: Text; lastUsedFrame: number }>();
-  private readonly textOccurrences = new Map<string, number>();
-  private readonly styles = new Map<string, TextStyle>();
-  private frame = 0;
-
-  public beginFrame(): void {
-    this.frame++;
-    this.spriteCursor = 0;
-    this.graphicsCursor = 0;
-    this.textOccurrences.clear();
-  }
-
-  public sprite(texture: Texture): Sprite {
-    let sp = this.sprites[this.spriteCursor];
-    if (!sp) {
-      sp = new Sprite(texture);
-      this.sprites.push(sp);
-    } else if (sp.texture !== texture) {
-      sp.texture = texture;
-    }
-    this.spriteCursor++;
-    sp.alpha = 1;
-    sp.tint = 0xffffff;
-    sp.scale.set(1, 1);
-    sp.skew.set(0, 0);
-    sp.rotation = 0;
-    sp.anchor.set(0, 0);
-    sp.blendMode = 'normal';
-    sp.visible = true;
-    return sp;
-  }
-
-  public graphics(): Graphics {
-    let g = this.graphicsList[this.graphicsCursor];
-    if (!g) {
-      g = new Graphics();
-      this.graphicsList.push(g);
-    } else {
-      g.clear();
-    }
-    this.graphicsCursor++;
-    g.alpha = 1;
-    g.position.set(0, 0);
-    g.scale.set(1, 1);
-    g.rotation = 0;
-    g.zIndex = 0;
-    g.visible = true;
-    return g;
-  }
-
-  public text(
-    content: string,
-    styleKey: string,
-    styleFactory: () => ConstructorParameters<typeof TextStyle>[0]
-  ): Text {
-    const baseKey = `${styleKey}\u0000${content}`;
-    const occurrence = this.textOccurrences.get(baseKey) ?? 0;
-    this.textOccurrences.set(baseKey, occurrence + 1);
-    const key = `${baseKey}\u0000${occurrence}`;
-
-    let entry = this.texts.get(key);
-    if (!entry) {
-      let style = this.styles.get(styleKey);
-      if (!style) {
-        style = new TextStyle(styleFactory());
-        this.styles.set(styleKey, style);
-      }
-      entry = { text: new Text({ text: content, style }), lastUsedFrame: this.frame };
-      this.texts.set(key, entry);
-    }
-    entry.lastUsedFrame = this.frame;
-    entry.text.alpha = 1;
-    entry.text.scale.set(1, 1);
-    entry.text.zIndex = 0;
-    return entry.text;
-  }
-
-  /** Releases GPU resources of objects that have not been used for a while. */
-  public endFrame(): void {
-    if (this.frame % 60 !== 0) return;
-    for (const [key, entry] of this.texts) {
-      if (this.frame - entry.lastUsedFrame > 120) {
-        entry.text.destroy({ texture: true, textureSource: true });
-        this.texts.delete(key);
-      }
-    }
-    const keepSprites = Math.max(256, this.spriteCursor * 2);
-    while (this.sprites.length > keepSprites) {
-      this.sprites.pop()?.destroy();
-    }
-    const keepGraphics = Math.max(64, this.graphicsCursor * 2);
-    while (this.graphicsList.length > keepGraphics) {
-      this.graphicsList.pop()?.destroy();
-    }
-  }
-
-  public destroy(): void {
-    for (const sp of this.sprites) {
-      if (!sp.destroyed) sp.destroy();
-    }
-    this.sprites.length = 0;
-    for (const g of this.graphicsList) {
-      if (!g.destroyed) g.destroy();
-    }
-    this.graphicsList.length = 0;
-    for (const entry of this.texts.values()) {
-      if (!entry.text.destroyed) {
-        entry.text.destroy({ texture: true, textureSource: true });
-      }
-    }
-    this.texts.clear();
-    this.textOccurrences.clear();
-    this.styles.clear();
-  }
-}
 
 export class IsoSceneView {
   public readonly app: Application;
@@ -1343,6 +459,9 @@ export class IsoSceneView {
   private isManualCameraPanning = false;
   private currentAppliedCursor = '';
   public hoveredWorldTile: { x: number; y: number; z: number } | null = null;
+  public readonly profiler = new FrameProfiler(
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('perf') === '1'
+  );
   public isHighlightAltHeld = false;
   public isHighlightPinned = false;
   private isMobilePerfProfile = false;
@@ -1545,6 +664,9 @@ export class IsoSceneView {
   private readonly displayPool = new FrameDisplayPool();
   private readonly scratchPbrLit = { r: 0, g: 0, b: 0, specular: 0 };
   private readonly scratchSurface = { nx: 0, ny: 0, roughness: 0, metallic: 0 };
+  private readonly scratchShadowOffset = { sdx: -16, sdy: 8 };
+  private readonly tallPropShadowCache = new Map<string, { sdx: number; sdy: number }>();
+  private tallPropShadowCacheKey = '';
   private readonly scratchGroundMod = { r: 1, g: 1, b: 1 };
   private readonly scratchMicroFoliage: MicroFoliagePlacement = {
     variant: 0,
@@ -2186,471 +1308,34 @@ export class IsoSceneView {
   }
 
   public applyEditorToolAtTile(centerX: number, centerY: number): void {
-    const map = this.game.map;
-    if (centerX < 0 || centerX >= map.width || centerY < 0 || centerY >= map.height) {
-      return;
-    }
-
-    const radius = this.editorBrushSize === 3 ? 1 : 0;
-    const affectedCoords: Array<{ x: number; y: number }> = [];
-    for (let dy = -radius; dy <= radius; dy++) {
-      for (let dx = -radius; dx <= radius; dx++) {
-        const tx = centerX + dx;
-        const ty = centerY + dy;
-        if (tx >= 0 && tx < map.width && ty >= 0 && ty < map.height) {
-          affectedCoords.push({ x: tx, y: ty });
-        }
-      }
-    }
-
-    if (this.activeTool === 'paint_terrain') {
-      for (const c of affectedCoords) {
-        map.tiles[c.y][c.x].terrain = this.editorTerrainType;
-        map.tiles[c.y][c.x].walkable =
-          this.editorTerrainType === 'abyss_water' ? false : this.editorTerrainWalkable;
-      }
-      this.game.bumpMapRevision();
-      this.game.recomputeFov();
-      this.game.addLog(
-        `[Edytor] Pomalowano teren (${centerX}, ${centerY}) pędzlem ${this.editorBrushSize}×${this.editorBrushSize}: ${this.editorTerrainType}.`
-      );
-      return;
-    }
-
-    const syncEntitiesElevationAtCoords = (): void => {
-      for (const c of affectedCoords) {
-        const tz = map.tiles[c.y][c.x].z;
-        if (tz > map.maxElevation) {
-          map.maxElevation = tz;
-        }
-        for (const prop of map.props) {
-          if (prop.x === c.x && prop.y === c.y) {
-            prop.z = tz;
-          }
-        }
-        for (const npc of this.game.npcs) {
-          if (npc.tileX === c.x && npc.tileY === c.y) {
-            npc.z = tz;
-          }
-        }
-        if (this.game.player.tileX === c.x && this.game.player.tileY === c.y) {
-          this.game.player.z = tz;
-        }
-      }
-      this.game.bumpMapRevision();
-    };
-
-    if (this.activeTool === 'raise_elevation') {
-      for (const c of affectedCoords) {
-        map.tiles[c.y][c.x].z = Math.min(4, map.tiles[c.y][c.x].z + 1);
-      }
-      syncEntitiesElevationAtCoords();
-      this.game.addLog(
-        `[Edytor] Podniesiono wysokość kafla (${centerX}, ${centerY}) do Z=${map.tiles[centerY][centerX].z}.`
-      );
-      return;
-    }
-
-    if (this.activeTool === 'lower_elevation') {
-      for (const c of affectedCoords) {
-        map.tiles[c.y][c.x].z = Math.max(0, map.tiles[c.y][c.x].z - 1);
-      }
-      syncEntitiesElevationAtCoords();
-      this.game.addLog(
-        `[Edytor] Obniżono wysokość kafla (${centerX}, ${centerY}) do Z=${map.tiles[centerY][centerX].z}.`
-      );
-      return;
-    }
-
-    if (this.activeTool === 'flatten_elevation') {
-      const targetZ = Math.max(0, Math.min(4, Math.round(this.editorTargetElevation)));
-      for (const c of affectedCoords) {
-        map.tiles[c.y][c.x].z = targetZ;
-      }
-      syncEntitiesElevationAtCoords();
-      this.game.addLog(
-        `[Edytor] Wyrównano wysokość (${centerX}, ${centerY}) do Z=${targetZ}.`
-      );
-      return;
-    }
-
-    if (this.activeTool === 'remove_prop') {
-      const existing = this.game.getPropAtTile(centerX, centerY);
-      if (existing) {
-        const idx = map.props.findIndex((p) => p.id === existing.id);
-        if (idx >= 0) {
-          map.props.splice(idx, 1);
-        }
-        if (existing.linkedLightId) {
-          const lIdx = map.lights.findIndex((l) => l.id === existing.linkedLightId);
-          if (lIdx >= 0) map.lights.splice(lIdx, 1);
-        }
-        this.game.rebuildPropGrid();
-        this.game.bumpMapRevision();
-        this.game.recomputeFov();
-        this.game.addLog(`[Edytor] Usunięto obiekt „${existing.name}” z (${centerX}, ${centerY}).`);
-        return;
-      }
-      const npcIdx = this.game.npcs.findIndex(
-        (n) => n.tileX === centerX && n.tileY === centerY
-      );
-      if (npcIdx >= 0) {
-        const removedNpc = this.game.npcs.splice(npcIdx, 1)[0];
-        this.game.addLog(`[Edytor] Usunięto postać „${removedNpc.recipe.name}” z (${centerX}, ${centerY}).`);
-      }
-      return;
-    }
-
-    if (this.activeTool === 'place_prop') {
-      const kind = this.editorPropKind;
-      const multiTileKinds: ReadonlyArray<PropKind> = [
-        'slavic_cottage',
-        'market_stall',
-        'ranger_tent',
-        'runic_altar',
-        'sarcophagus',
-        'fallen_log'
-      ];
-      let sizeX = 1;
-      let sizeY = 1;
-      if (multiTileKinds.includes(kind)) {
-        if (this.editorPropOrientation === '2x1') {
-          sizeX = 2;
-          sizeY = 1;
-        } else if (this.editorPropOrientation === '1x2') {
-          sizeX = 1;
-          sizeY = 2;
-        }
-      }
-
-      // Remove any overlapping prop in footprint
-      for (let dy = 0; dy < sizeY; dy++) {
-        for (let dx = 0; dx < sizeX; dx++) {
-          const overlap = this.game.getPropAtTile(centerX + dx, centerY + dy);
-          if (overlap) {
-            const idx = map.props.findIndex((p) => p.id === overlap.id);
-            if (idx >= 0) map.props.splice(idx, 1);
-          }
-        }
-      }
-
-      const passableKinds: ReadonlyArray<PropKind> = [
-        'wildflower_patch',
-        'ground_loot',
-        'exit_path',
-        'watermill_wheel',
-        'perched_crow'
-      ];
-      const sightBlockingKinds: ReadonlyArray<PropKind> = [
-        'wall_block',
-        'pillar',
-        'dungeon_column',
-        'door',
-        'pine_tree',
-        'ancient_oak',
-        'dead_tree',
-        'slavic_cottage',
-        'watchtower',
-        'rock_cliff'
-      ];
-      const interactiveKinds: ReadonlyArray<PropKind> = [
-        'door',
-        'torch_sconce',
-        'arcane_crystal',
-        'chest',
-        'sarcophagus',
-        'campfire',
-        'ground_loot',
-        'exit_path',
-        'market_stall',
-        'slavic_shrine',
-        'slavic_well',
-        'watermill_wheel',
-        'perched_crow',
-        'travel_signpost',
-        'watchtower',
-        'dungeon_barrel',
-        'dungeon_crate'
-      ];
-
-      const z = map.tiles[centerY][centerX].z;
-      const propId = `editor_prop_${kind}_${centerX}_${centerY}_${Date.now()}`;
-      let linkedLightId: string | undefined;
-
-      if (kind === 'campfire' || kind === 'torch_sconce' || kind === 'arcane_crystal') {
-        linkedLightId = `light_${propId}`;
-        const isArcane = kind === 'arcane_crystal';
-        map.lights.push({
-          id: linkedLightId,
-          x: centerX,
-          y: centerY,
-          z: z + 1.4,
-          color: isArcane ? { r: 72, g: 224, b: 255 } : { r: 255, g: 164, b: 64 },
-          intensity: 1.5,
-          radius: 6.5,
-          flickerSpeed: isArcane ? 1.8 : 4.2,
-          enabled: true
-        });
-      }
-
-      map.props.push({
-        id: propId,
-        name: `${kind} (#${this.editorPropVariant})`,
-        kind,
-        variant: this.editorPropVariant,
-        x: centerX,
-        y: centerY,
-        z,
-        sizeX,
-        sizeY,
-        heightZ: sightBlockingKinds.includes(kind) ? 2.6 : 1.2,
-        blocksMovement: !passableKinds.includes(kind),
-        blocksSight: sightBlockingKinds.includes(kind),
-        interactive: interactiveKinds.includes(kind),
-        isOpen: false,
-        lootItems:
-          kind === 'chest' ||
-          kind === 'sarcophagus' ||
-          kind === 'market_stall' ||
-          kind === 'ground_loot' ||
-          kind === 'dungeon_barrel' ||
-          kind === 'dungeon_crate'
-            ? ['item_raw_sausage']
-            : undefined,
-        linkedLightId
-      });
-
-      this.game.rebuildPropGrid();
-      this.game.bumpMapRevision();
-      this.game.recomputeFov();
-      this.game.addLog(
-        `[Edytor] Postawiono obiekt „${kind}” (wariant #${this.editorPropVariant}, ${sizeX}×${sizeY}) na (${centerX}, ${centerY}).`
-      );
-      return;
-    }
-
-    if (this.activeTool === 'place_torch_light' || this.activeTool === 'place_arcane_light') {
-      const isArcane = this.activeTool === 'place_arcane_light';
-      const z = map.tiles[centerY][centerX].z + 1.5;
-      map.lights.push({
-        id: `custom_light_${Date.now()}_${Math.random()}`,
-        x: centerX,
-        y: centerY,
-        z,
-        color: isArcane ? { r: 68, g: 228, b: 255 } : { r: 255, g: 168, b: 64 },
-        intensity: 1.45,
-        radius: 6.2,
-        flickerSpeed: isArcane ? 1.8 : 4.2,
-        enabled: true
-      });
-      this.game.addLog(
-        `[Edytor] Dodano źródło światła PBR (${isArcane ? 'Eteryczny Kryształ' : 'Płomień Pochodni'}) na (${centerX}, ${centerY}).`
-      );
-      return;
-    }
-
-    if (this.activeTool === 'remove_light') {
-      let nearestIdx = -1;
-      let nearestDist = 2.5;
-      map.lights.forEach((l, idx) => {
-        const d = Math.hypot(l.x - centerX, l.y - centerY);
-        if (d <= nearestDist) {
-          nearestDist = d;
-          nearestIdx = idx;
-        }
-      });
-      if (nearestIdx >= 0) {
-        const removed = map.lights.splice(nearestIdx, 1)[0];
-        this.game.addLog(`[Edytor] Usunięto źródło światła PBR (${removed.id}) w pobliżu (${centerX}, ${centerY}).`);
-      }
-      return;
-    }
-
-    if (this.activeTool === 'spawn_npc') {
-      const seed = Math.floor(Math.random() * 89000) + 1000;
-      const recipe = generateRandomCharacterRecipe(seed);
-      const z = map.tiles[centerY][centerX].z;
-      this.game.npcs.push({
-        id: `npc_editor_${seed}_${Date.now()}`,
-        recipe,
-        x: centerX + 0.5,
-        y: centerY + 0.5,
-        z,
-        tileX: centerX,
-        tileY: centerY,
-        direction: 4,
-        isMoving: false,
-        animFrame: 0,
-        animTimer: 0,
-        path: [],
-        dialogueId: 'npc_dobromir'
-      });
-      this.game.addLog(`[Edytor] Umieszczono NPC „${recipe.name}” na kaflu (${centerX}, ${centerY}).`);
-      return;
-    }
-
-    if (this.activeTool === 'spawn_enemy') {
-      const diff = this.editorEnemyDifficulty;
-      const seed = Math.floor(Math.random() * 89000) + 2000;
-      const recipe = generateRandomCharacterRecipe(seed);
-      const z = map.tiles[centerY][centerX].z;
-
-      const tierConfig =
-        diff === 'easy'
-          ? {
-              name: 'Zdziczały Maruder Szlaku',
-              label: '🟢 ŁATWY',
-              hp: 48,
-              ap: 8,
-              skill: 56,
-              armorBonus: -2,
-              dmgBonus: -4
-            }
-          : diff === 'very_hard'
-            ? {
-                name: 'Upadły Czempion Pogranicza',
-                label: '🔴 BARDZO TRUDNY',
-                hp: 168,
-                ap: 11,
-                skill: 92,
-                armorBonus: 18,
-                dmgBonus: 8
-              }
-            : {
-                name: 'Najemny Wiarus z Jaru',
-                label: '🟡 NORMALNY',
-                hp: 96,
-                ap: 10,
-                skill: 74,
-                armorBonus: 4,
-                dmgBonus: 2
-              };
-
-      recipe.name = tierConfig.name;
-      recipe.title = `${tierConfig.label} Przeciwnik`;
-
-      this.game.npcs.push({
-        id: `enemy_editor_${diff}_${Date.now()}`,
-        recipe,
-        x: centerX + 0.5,
-        y: centerY + 0.5,
-        z,
-        tileX: centerX,
-        tileY: centerY,
-        direction: 4,
-        isMoving: false,
-        animFrame: 0,
-        animTimer: 0,
-        path: [],
-        combat: {
-          isHostile: true,
-          difficulty: diff,
-          difficultyLabel: tierConfig.label,
-          aggroRadius: 3.5,
-          hp: tierConfig.hp,
-          maxHp: tierConfig.hp,
-          ap: tierConfig.ap,
-          maxAp: tierConfig.ap,
-          proficiencies: createDefaultProficiencies({ blades: tierConfig.skill }),
-          defending: false,
-          dazedHeadTurns: 0,
-          crippledLegsTurns: 0,
-          xpReward: 6,
-          lootTable: ['item_raw_sausage'],
-          isAlive: true,
-          customArmorBonus: tierConfig.armorBonus,
-          customDamageBonus: tierConfig.dmgBonus
-        }
-      });
-      this.game.addLog(
-        `[Edytor] Umieszczono przeciwnika (${tierConfig.label}) na kaflu (${centerX}, ${centerY}).`
-      );
-    }
+    applyEditorToolToGame(this.game, this, centerX, centerY);
   }
 
   public exportMapToJson(): string {
-    return JSON.stringify(this.game.map, null, 2);
+    return exportGameMapToJson(this.game);
   }
 
   public importMapFromJson(jsonText: string): boolean {
-    try {
-      const parsed = JSON.parse(jsonText);
-      if (
-        !parsed ||
-        typeof parsed.width !== 'number' ||
-        typeof parsed.height !== 'number' ||
-        !Array.isArray(parsed.tiles) ||
-        !Array.isArray(parsed.props)
-      ) {
-        this.game.addLog('[Edytor] Błąd importu: nieprawidłowy format JSON mapy.');
-        return false;
-      }
-      this.game.map.width = parsed.width;
-      this.game.map.height = parsed.height;
-      this.game.map.name = parsed.name || this.game.map.name;
-      this.game.map.subtitle = parsed.subtitle || this.game.map.subtitle;
-      this.game.map.tiles = parsed.tiles;
-      this.game.map.props = parsed.props;
-      this.game.map.lights = Array.isArray(parsed.lights) ? parsed.lights : [];
-      this.game.rebuildPropGrid();
-      this.game.bumpMapRevision();
-      this.game.recomputeFov();
-      this.game.addLog(`[Edytor] Wczytano mapę „${this.game.map.name}” (${parsed.width}×${parsed.height}) z pliku JSON.`);
-      this.onUiStateChange?.();
-      return true;
-    } catch {
-      this.game.addLog('[Edytor] Błąd parsowania pliku JSON mapy.');
-      return false;
-    }
+    const ok = importGameMapFromJson(this.game, jsonText);
+    if (ok) this.onUiStateChange?.();
+    return ok;
   }
 
   public fillMapTerrain(
     terrain: TileTerrainType = this.editorTerrainType,
     walkable = this.editorTerrainWalkable
   ): void {
-    const map = this.game.map;
-    const isWalkable = terrain === 'abyss_water' ? false : walkable;
-    for (let y = 0; y < map.height; y++) {
-      for (let x = 0; x < map.width; x++) {
-        map.tiles[y][x].terrain = terrain;
-        map.tiles[y][x].walkable = isWalkable;
-      }
-    }
-    this.game.bumpMapRevision();
-    this.game.recomputeFov();
-    this.game.addLog(`[Edytor] Wypełniono całą mapę (${map.width}×${map.height}) terenem: ${terrain}.`);
+    fillGameMapTerrain(this.game, terrain, walkable);
     this.onUiStateChange?.();
   }
 
   public flattenAllMapElevation(targetZ = 0): void {
-    const map = this.game.map;
-    const clampedZ = Math.max(0, Math.min(4, Math.round(targetZ)));
-    for (let y = 0; y < map.height; y++) {
-      for (let x = 0; x < map.width; x++) {
-        map.tiles[y][x].z = clampedZ;
-      }
-    }
-    for (const p of map.props) {
-      p.z = clampedZ;
-    }
-    for (const n of this.game.npcs) {
-      n.z = clampedZ;
-    }
-    this.game.player.z = clampedZ;
-    map.maxElevation = Math.max(map.maxElevation, clampedZ);
-    this.game.bumpMapRevision();
-    this.game.addLog(`[Edytor] Wyrównano wysokość całej mapy do poziomu Z=${clampedZ}.`);
+    flattenGameMapElevation(this.game, targetZ);
     this.onUiStateChange?.();
   }
 
   public clearMapEntities(): void {
-    this.game.map.props.length = 0;
-    this.game.map.lights.length = 0;
-    this.game.npcs.length = 0;
-    this.game.rebuildPropGrid();
-    this.game.bumpMapRevision();
-    this.game.recomputeFov();
-    this.game.addLog('[Edytor] Wyczyszczono wszystkie obiekty, światła i NPC z mapy (czysta makieta).');
+    clearGameMapEntities(this.game);
     this.onUiStateChange?.();
   }
 
@@ -4137,7 +2822,7 @@ export class IsoSceneView {
 
     window.addEventListener('keydown', (e) => {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
-      if (document.querySelector(BLOCKING_MODAL_SELECTOR)) {
+      if (document.querySelector(getBlockingModalSelector())) {
         this.keysDown.clear();
         this.isHighlightAltHeld = false;
         return;
@@ -4183,7 +2868,7 @@ export class IsoSceneView {
     canvas.addEventListener(
       'wheel',
       (e) => {
-        if (document.querySelector(BLOCKING_MODAL_SELECTOR)) return;
+        if (document.querySelector(getBlockingModalSelector())) return;
         e.preventDefault();
         const rect = canvas.getBoundingClientRect();
         this.zoomAnchorX = e.clientX - rect.left;
@@ -4439,7 +3124,7 @@ export class IsoSceneView {
     this.touchCombatExecutor = (cx, cy) => executePrimaryInteractAt(cx, cy, true);
 
     canvas.addEventListener('pointerdown', (e) => {
-      if (document.querySelector(BLOCKING_MODAL_SELECTOR)) {
+      if (document.querySelector(getBlockingModalSelector())) {
         return;
       }
 
@@ -4468,7 +3153,7 @@ export class IsoSceneView {
               touchTapCandidate.pointerId !== e.pointerId ||
               touchTapCandidate.dragged ||
               activeTouchPointers.size !== 1 ||
-              document.querySelector(BLOCKING_MODAL_SELECTOR)
+              document.querySelector(getBlockingModalSelector())
             ) {
               return;
             }
@@ -4667,7 +3352,7 @@ export class IsoSceneView {
       }
 
       const target = e.target as HTMLElement | null;
-      const isBlockingModalOpen = Boolean(document.querySelector(BLOCKING_MODAL_SELECTOR));
+      const isBlockingModalOpen = Boolean(document.querySelector(getBlockingModalSelector()));
       if (isBlockingModalOpen) {
         this.isDraggingCamera = false;
         this.isPaintingWithBrush = false;
@@ -4678,11 +3363,7 @@ export class IsoSceneView {
         }
         return;
       }
-      const overUi = Boolean(
-        target?.closest(
-          '.top-bar, .top-bar button, .hero-card, .chronicle-log.expanded, .chronicle-log .chronicle-toggle-btn, .chronicle-log .combat-tab-btn, .chronicle-log .combat-report-tag-btn, .combat-top-banner, .combat-unified-dock, .combat-tactical-bar, .combat-live-log, .combat-confirm-backdrop, .combat-report-modal-backdrop, .item-details-backdrop, .character-backdrop, .character-drawer, .credits-modal-backdrop, .credits-modal-window, .inventory-drawer, .inspector-card, .inspector-expand-btn, .dialogue-modal, .ostrze-overlay'
-        )
-      );
+      const overUi = Boolean(target?.closest(getUiOverlaySelector()));
       this.updateEdgePanPointerState(e.clientX, e.clientY, true, overUi);
 
       if (this.isDraggingCamera) {
@@ -4731,7 +3412,7 @@ export class IsoSceneView {
           !isCancel &&
           !touchTapCandidate.dragged &&
           !touchTapCandidate.longPressed &&
-          !document.querySelector(BLOCKING_MODAL_SELECTOR);
+          !document.querySelector(getBlockingModalSelector());
         const tapX = e.clientX;
         const tapY = e.clientY;
         touchTapCandidate = null;
@@ -4908,7 +3589,7 @@ export class IsoSceneView {
 
   public stepCameraEdgePan(dt: number, viewportW: number, viewportH: number): void {
     const modalOpen =
-      typeof document !== 'undefined' && Boolean(document.querySelector(BLOCKING_MODAL_SELECTOR));
+      typeof document !== 'undefined' && Boolean(document.querySelector(getBlockingModalSelector()));
     if (
       this.isDraggingCamera ||
       this.game.combatState.active ||
@@ -6668,57 +5349,13 @@ export class IsoSceneView {
   }
 
   private buildScreenSpaceLights(): ScreenSpacePointLight[] {
-    const result: ScreenSpacePointLight[] = [];
-    const { width: mapW, height: mapH } = this.game.map;
-
-    for (const l of this.game.map.lights) {
-      if (!l.enabled) continue;
-      const rot = toRotatedContinuous(l.x + 0.5, l.y + 0.5, mapW, mapH, this.rotation);
-      const scr = gridToScreen(rot.rx, rot.ry, l.z);
-      const flicker =
-        1.0 +
-        Math.sin(this.elapsedSeconds * l.flickerSpeed + l.x * 1.7) * 0.09 +
-        Math.cos(this.elapsedSeconds * l.flickerSpeed * 1.6 + l.y) * 0.05;
-
-      result.push({
-        screenX: scr.x,
-        screenY: scr.y,
-        zHeightPx: 42,
-        r: l.color.r / 255,
-        g: l.color.g / 255,
-        b: l.color.b / 255,
-        intensity: l.intensity * flicker,
-        radiusPx: l.radius * (TILE_WIDTH * 0.5)
-      });
-    }
-
-    // Add player's dynamic light (Torch / Astral Staff or subtle Hero Key Light)
-    const playerOffhand = this.game.player.recipe.equipment.offHand;
-    const playerMainhand = this.game.player.recipe.equipment.mainHand;
-    const pRot = toRotatedContinuous(
-      this.game.player.x,
-      this.game.player.y,
-      mapW,
-      mapH,
-      this.rotation
-    );
-    const pScr = gridToScreen(pRot.rx, pRot.ry, this.game.player.z + 1.4);
-
-    if (playerOffhand === 'offhand_torch' || playerMainhand === 'weapon_astral_staff') {
-      const isStaff = playerMainhand === 'weapon_astral_staff';
-      result.push({
-        screenX: pScr.x,
-        screenY: pScr.y,
-        zHeightPx: 46,
-        r: isStaff ? 0.35 : 1.0,
-        g: isStaff ? 0.88 : 0.68,
-        b: isStaff ? 1.0 : 0.28,
-        intensity: 1.45 + Math.sin(this.elapsedSeconds * 5.0) * 0.08,
-        radiusPx: 5.8 * (TILE_WIDTH * 0.5)
-      });
-    }
-
-    return result;
+    return buildScreenSpaceLightsForScene(this.game.map, this.rotation, this.elapsedSeconds, {
+      x: this.game.player.x,
+      y: this.game.player.y,
+      z: this.game.player.z,
+      offHand: this.game.player.recipe.equipment.offHand,
+      mainHand: this.game.player.recipe.equipment.mainHand
+    });
   }
 
   private computeRgbTintForScreenPoint(
@@ -6731,35 +5368,24 @@ export class IsoSceneView {
     fovFactor: number,
     lights: ReadonlyArray<ScreenSpacePointLight>
   ): number {
-    if (this.bufferMode !== 'final_pbr') {
-      return 0xffffff;
-    }
-
-    this.scratchSurface.nx = nx;
-    this.scratchSurface.ny = ny;
-    this.scratchSurface.roughness = roughness;
-    this.scratchSurface.metallic = metallic;
-
-    // Keep night moonlight readable near the hero (distant areas fade into night fog-of-war in GLSL)
-    const effectiveAmbient = Math.max(0.42, this.game.ambientLightIntensity);
-    const lit = evaluateDeferredPbrLightAtPoint(
+    return computeRgbTintForPoint(
+      this.bufferMode,
       sx,
       sy,
-      this.scratchSurface,
+      nx,
+      ny,
+      roughness,
+      metallic,
+      fovFactor,
+      this.game.ambientLightIntensity,
       lights,
-      effectiveAmbient,
+      this.scratchSurface,
       this.scratchPbrLit
     );
-
-    // Softly compress tint into [0..240] so sprites never blow out when combined with the GLSL shader
-    const compress = (v: number): number => v / (1.0 + v * 0.55);
-    const r = Math.min(242, Math.max(18, Math.round(compress(lit.r) * fovFactor * 245)));
-    const g = Math.min(242, Math.max(20, Math.round(compress(lit.g) * fovFactor * 245)));
-    const b = Math.min(246, Math.max(26, Math.round(compress(lit.b) * fovFactor * 250)));
-    return (r << 16) | (g << 8) | b;
   }
 
   private renderFrame(): void {
+    const perfStartMs = this.profiler.enabled ? performance.now() : 0;
     this.displayPool.beginFrame();
     const cursorKey = `${this.hoveredWorldTile?.x ?? -1},${this.hoveredWorldTile?.y ?? -1}|${this.activeTool}|${this.activeEdgeDirection ?? ''}|${this.isDraggingCamera ? 1 : 0}`;
     if (cursorKey !== this.lastCursorKey) {
@@ -8293,25 +6919,29 @@ export class IsoSceneView {
                 prop.kind === 'training_dummy';
 
               if (isTall) {
-                let sdx = -16;
-                let sdy = 8;
-                if (screenLights.length > 0) {
-                  let nearest = screenLights[0];
-                  let bestDSq = Infinity;
-                  for (const l of screenLights) {
-                    const lx = scr.x - l.screenX;
-                    const ly = scr.y - l.screenY;
-                    const dSq = lx * lx + ly * ly;
-                    if (dSq < bestDSq) {
-                      bestDSq = dSq;
-                      nearest = l;
-                    }
+                const hasMovingLight =
+                  this.game.player.recipe.equipment.offHand === 'offhand_torch' ||
+                  this.game.player.recipe.equipment.mainHand === 'weapon_astral_staff';
+                let sdx: number;
+                let sdy: number;
+                if (hasMovingLight) {
+                  computeTallPropShadowOffset(scr.x, scr.y, screenLights, this.scratchShadowOffset);
+                  sdx = this.scratchShadowOffset.sdx;
+                  sdy = this.scratchShadowOffset.sdy;
+                } else {
+                  const cacheKey = `${this.game.map.id}|${this.game.mapRevision}|${this.rotation}|${screenLights.length}`;
+                  if (cacheKey !== this.tallPropShadowCacheKey) {
+                    this.tallPropShadowCache.clear();
+                    this.tallPropShadowCacheKey = cacheKey;
                   }
-                  const dx = scr.x - nearest.screenX;
-                  const dy = scr.y - nearest.screenY;
-                  const len = Math.max(1, Math.sqrt(bestDSq));
-                  sdx = (dx / len) * 26;
-                  sdy = (dy / len) * 13;
+                  let cached = this.tallPropShadowCache.get(prop.id);
+                  if (!cached) {
+                    computeTallPropShadowOffset(scr.x, scr.y, screenLights, this.scratchShadowOffset);
+                    cached = { sdx: this.scratchShadowOffset.sdx, sdy: this.scratchShadowOffset.sdy };
+                    this.tallPropShadowCache.set(prop.id, cached);
+                  }
+                  sdx = cached.sdx;
+                  sdy = cached.sdy;
                 }
                 aoGfx
                   .ellipse(scr.x + sdx * 0.65, scr.y + sdy * 0.65, baseRx * 1.08, baseRy * 1.08)
@@ -10147,7 +8777,7 @@ export class IsoSceneView {
           .fill({ color: 0x111318, alpha: edgeFade * 0.88 });
       }
 
-      // 4c. Render Perched / Spooked Fence Crows (auto-upgrades to 3D `kruk_ostrze` sprite sheet when available)
+      // 4c. Render Perched / Spooked Fence Crows (auto-upgrades to 3D crow sprite sheet when available)
       const crow3DSpec = getAmbientCrow3DSpec();
       for (const c of this.perchedCrows) {
         const cx = Math.max(0, Math.min(mapW - 1, Math.floor(c.x)));
@@ -10163,7 +8793,7 @@ export class IsoSceneView {
         const flightFade =
           c.state === 'flying' ? Math.max(0, Math.min(1, (4.6 - c.stateTimer) / 0.9)) : 1;
 
-        // If 3D sprite pack `kruk_ostrze` is registered and loaded, render the 8-dir 3D sprite
+        // If a 3D crow sprite pack is registered and loaded, render the 8-dir 3D sprite
         let rendered3D = false;
         if (crow3DSpec) {
           const role: SpriteSheet3DClipRole =
@@ -10434,6 +9064,14 @@ export class IsoSceneView {
     }
 
     this.displayPool.endFrame();
+    if (this.profiler.enabled) {
+      this.profiler.recordFrame({
+        renderMs: performance.now() - perfStartMs,
+        sortedChildren: this.sortedObjectLayer.children.length,
+        floorDynamicChildren: this.floorDynamicLayer.children.length,
+        lightCount: screenLights.length
+      });
+    }
   }
 
   private getSmokeTextures(): Texture[] {

@@ -55,6 +55,9 @@ describe('Combat Logic In-Depth Audit (AP Economy, Combat Maneuvers, Status Effe
     // 4. Atakujący traci postawę obronną po wyprowadzeniu własnego ciosu
     expect(game.player.combat!.defending).toBe(false);
 
+    // Odczekaj zakończenie animacji ataku (combatAnimLockTimer) przed testem ruchu
+    game.update(1.0);
+
     // 5. Ruch w walce (-1 AP per tile)
     const apBeforeMove = game.player.combat!.ap;
     let targetX = game.player.tileX;

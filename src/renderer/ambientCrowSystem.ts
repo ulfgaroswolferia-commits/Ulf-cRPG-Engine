@@ -74,7 +74,7 @@ export const CROW_FLIGHT_MAX_SEC = 4.6;
 let registeredCrow3DSpec: SpriteSheet3DActorSpec | null = null;
 
 /**
- * Registers the future Blender/Meshy 3D sprite pack (`kruk_ostrze`) for ambient perched crows.
+ * Registers an optional 3D sprite pack for ambient perched crows.
  * When present (clips: `idle` = Idle_Perch, `attack` = Takeoff, `run` = Fly_Away),
  * the renderer automatically switches from the procedural silhouette to the 8-dir 3D sprite sheet.
  */

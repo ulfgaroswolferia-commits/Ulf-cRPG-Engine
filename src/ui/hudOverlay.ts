@@ -115,6 +115,8 @@ export interface HudOverlayOptions {
   disableMuteHotkey?: boolean;
   /** Disables the engine's [I]/[K] shortcuts when the host app manages those keys directly. */
   disableCharacterSheetHotkeys?: boolean;
+  /** Optional custom credits modal HTML provided by the host game. */
+  renderCreditsModalHtml?: () => string;
 }
 
 const LEFT_PAPERDOLL_SLOTS: ReadonlyArray<EquipSlot> = ['head', 'cloak', 'torso', 'legs'];
@@ -2569,7 +2571,7 @@ export class HudOverlay {
 
       <div class="bottom-hud ${this.game.combatState.active ? 'combat-mode-active' : ''}">
         ${(() => {
-          const preview = this.scene.getPendingTouchCombatPreview();
+          const preview = this.scene.getPendingTouchCombatPreview?.() ?? null;
           if (!preview) return '';
           const detailHtml = preview.detail
             ? `<span class="mobile-confirm-detail">${escapeHtml(preview.detail)}</span>`
@@ -2892,10 +2894,12 @@ export class HudOverlay {
 
     // Skip DOM teardown completely if HUD markup is byte-for-byte unchanged (prevents backdrop-filter flicker)
     if (nextHtml === this.lastRenderedHtml && this.root.firstElementChild) {
+      this.scene.profiler?.recordHudRender(false);
       return;
     }
     this.lastRenderedHtml = nextHtml;
     this.root.innerHTML = nextHtml;
+    this.scene.profiler?.recordHudRender(true);
 
     for (const [sel, top] of preservedScrollTops) {
       const el = this.root.querySelector<HTMLElement>(sel);
@@ -3658,6 +3662,9 @@ export class HudOverlay {
 
   private renderCreditsModalHtml(): string {
     if (!this.isCreditsOpen) return '';
+    if (this.options.renderCreditsModalHtml) {
+      return this.options.renderCreditsModalHtml();
+    }
 
     return `
       <div class="credits-modal-backdrop" data-action="close-credits" role="dialog" aria-modal="true" aria-label="Twórcy i licencje">
@@ -3667,7 +3674,7 @@ export class HudOverlay {
               <span class="credits-crest">❖</span>
               <div>
                 <h2>Twórcy, Licencje i Wymogi Formalne</h2>
-                <div class="credits-subtitle">Voided: na przekór gwiazdom (Ostrze 2.5D) — Credits &amp; Legal Notices</div>
+                <div class="credits-subtitle">Ulf-cRPG-Engine 2.5D — Credits &amp; Legal Notices</div>
               </div>
             </div>
             <button type="button" class="credits-close-btn" data-action="close-credits" title="Zamknij (Klawisz Esc)">✕ Zamknij [Esc]</button>
@@ -3675,36 +3682,20 @@ export class HudOverlay {
 
           <div class="credits-modal-body" tabindex="0">
             <div class="credits-section-box credits-authors-hero">
-              <div class="credits-section-title">⚔️ Twórcy Gry — „Voided: na przekór gwiazdom” (Ostrze 2.5D)</div>
+              <div class="credits-section-title">⚔️ Silnik Izometryczny — Ulf-cRPG-Engine 2.5D</div>
               <ul class="credits-list">
                 <li>
-                  <strong>Pomysł świata i gry, fabuła, dialogi, mechanika i pierwowzór terminalowy:</strong>
-                  <strong>Daniel „Twiist” Antonik</strong>
-                </li>
-                <li>
-                  <strong>Realizacja wersji 2.5D, port, oprawa oraz silnik Ulf-cRPG-Engine:</strong>
+                  <strong>Architektura silnika 2.5D, renderer Deferred Normal-Mapped PBR i systemy RPG:</strong>
                   <strong>Jakub „Ulfgaros” Górski</strong>
                 </li>
               </ul>
-              <p style="margin-top: 6px; font-size: 12px; opacity: 0.88;">
-                Wersja 2.5D jest autorskim portem terminalowej gry RPG „Voided: na przekór gwiazdom” na izometryczny silnik Ulf-cRPG-Engine z oświetleniem Deferred Normal-Mapped PBR.
-              </p>
             </div>
 
             <div class="credits-section-box">
-              <div class="credits-section-title">📜 Licencje Gry i Silnika (Wymogi Prawne)</div>
+              <div class="credits-section-title">📜 Licencja Silnika</div>
               <ul class="credits-list">
                 <li>
-                  <strong>Treść gry (fabuła, dialogi, świat, opisy, mapy — „Voided: na przekór gwiazdom”):</strong>
-                  Copyright © 2026 Daniel Twiist Antonik — Licencja
-                  <em><a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.pl" target="_blank" rel="noopener noreferrer">CC BY-NC-SA 4.0</a></em>
-                  (Uznanie autorstwa – Użycie niekomercyjne – Na tych samych warunkach 4.0; zmodyfikowano i zaadaptowano do wersji 2.5D).
-                </li>
-                <li>
-                  <strong>Oryginalny kod CLI („ostrze”):</strong> Copyright © 2026 Daniel Twiist Antonik — Licencja <em>MIT License</em>.
-                </li>
-                <li>
-                  <strong>Silnik Ulf-cRPG-Engine i kod portu 2.5D:</strong> Copyright © 2026 Jakub Górski — Licencja <em>MIT License</em>.
+                  <strong>Silnik Ulf-cRPG-Engine:</strong> Copyright © 2026 Jakub Górski — Licencja <em>MIT License</em>.
                 </li>
               </ul>
             </div>

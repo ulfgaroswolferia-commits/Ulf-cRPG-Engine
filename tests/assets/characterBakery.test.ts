@@ -143,7 +143,8 @@ describe('characterBakery - Modular Isometric Character Generation & Texture Bak
 
     const skelRecipe = generateRandomCharacterRecipe(606, 'enemy_kurhan_skeleton');
     const bakedSkel = bakeCharacterBuffers(skelRecipe);
-    expect(bakedSkel.albedoRGBA[(48 * sheetW + 32) * 4 + 3]).toBe(255);
+    const padY = Math.max(0, bakedSkel.frameHeight - 96);
+    expect(bakedSkel.albedoRGBA[((48 + padY) * sheetW + 32) * 4 + 3]).toBe(255);
 
     // Clear registered sheets so subsequent procedural fallback tests remain isolated
     registerCharacterSpriteSheets(new Map());
