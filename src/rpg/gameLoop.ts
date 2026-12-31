@@ -2210,6 +2210,17 @@ export class CrpgGameState {
     this.player.combat!.defending = false;
     this.progression.furyApRefundedThisTurn = false;
 
+    // Refresh living hostile participants' AP at the start of the new round so
+    // player-inflicted AP penalties during the player's turn (and Round-1 ambush/reinforcement AP)
+    // are preserved when each enemy takes its turn.
+    for (const id of this.combatState.participantIds) {
+      const npc = this.npcs.find((n) => n.id === id);
+      if (!npc?.combat || !npc.combat.isHostile || !npc.combat.isAlive) continue;
+      const eSnap = this.getActorCombatant(npc);
+      npc.combat.maxAp = Math.max(npc.combat.maxAp, eSnap.derived.maxAp);
+      npc.combat.ap = npc.combat.maxAp;
+    }
+
     for (const [skillId, cd] of Object.entries(this.progression.activeCooldowns)) {
       if (cd > 1) {
         this.progression.activeCooldowns[skillId] = cd - 1;
@@ -2302,8 +2313,8 @@ export class CrpgGameState {
       const ec = enemy.combat;
       ec.defending = false;
       const eSnap = this.getActorCombatant(enemy);
-      ec.maxAp = eSnap.derived.maxAp;
-      ec.ap = eSnap.derived.maxAp;
+      ec.maxAp = Math.max(ec.maxAp, eSnap.derived.maxAp);
+      ec.ap = Math.max(0, ec.ap);
 
       const moveApCost = ec.crippledLegsTurns > 0 ? 2 : 1;
       const dist = Math.hypot(this.player.tileX - enemy.tileX, this.player.tileY - enemy.tileY);
@@ -2630,8 +2641,8 @@ export class CrpgGameState {
     ec.defending = false;
 
     const eSnap = this.getActorCombatant(enemy);
-    ec.maxAp = eSnap.derived.maxAp;
-    ec.ap = eSnap.derived.maxAp;
+    ec.maxAp = Math.max(ec.maxAp, eSnap.derived.maxAp);
+    ec.ap = Math.max(0, ec.ap);
 
     const moveApCost = ec.crippledLegsTurns > 0 ? 2 : 1;
 
@@ -2882,8 +2893,15 @@ export class CrpgGameState {
         const playerSnap = this.getActorCombatant(this.player);
         const oppDist = Math.hypot(opp.tileX - this.player.tileX, opp.tileY - this.player.tileY);
         const rng = () => Math.random();
-        // resolveCombatAttack already subtracts oppOut.damageDealt from this.player.combat.hp
+        // resolveCombatAttack already subtracts oppOut.damageDealt from this.player.combat.hp;
+        // preserve the enemy's own Guard and AP since an opportunity attack is a free reaction.
+        const savedOppDefending = opp.combat?.defending ?? false;
+        const savedOppAp = opp.combat?.ap ?? 0;
         const oppOut = resolveCombatAttack(enemySnap, playerSnap, oppDist, 'quick', rng);
+        if (opp.combat) {
+          opp.combat.defending = savedOppDefending;
+          opp.combat.ap = savedOppAp;
+        }
         opp.direction = deltaToDirection8(
           this.player.tileX - opp.tileX,
           this.player.tileY - opp.tileY

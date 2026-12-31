@@ -1196,13 +1196,14 @@ export class HudOverlay {
 
     const beltSlots = this.game.getCombatQuickBeltSlots?.() ?? [];
     const hasAnyBeltSlots = beltSlots.some((s) => s !== null);
+    const beltSlotIndices = Array.from({ length: Math.max(4, beltSlots.length) }, (_, i) => i);
     const beltHtml = hasAnyBeltSlots
       ? `
         <div class="combat-quick-belt" role="group" aria-label="Pas szybkiego użycia">
-          ${[0, 1, 2, 3]
+          ${beltSlotIndices
             .map((slotIdx) => {
               const slot = beltSlots[slotIdx] ?? null;
-              const hotkey = slotIdx + 4;
+              const hotkey = slotIdx < 4 ? String(slotIdx + 4) : `S${slotIdx + 1}`;
               if (!slot) {
                 return `
                   <div class="belt-slot-card empty" aria-label="Pusty slot pasa ${hotkey}">
