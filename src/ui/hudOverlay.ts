@@ -108,6 +108,7 @@ export interface HudOverlayOptions {
   onNewGame?: () => void;
   onToggleAudio?: (muted: boolean) => void;
   onStealthToggled?: (active: boolean) => void;
+  onCombatTargetSelected?: (targetId: string) => void;
   onEscapeNoModal?: () => void;
   /** Returns true when a host-app modal overlay is open and engine hotkeys must yield. */
   isExternalModalOpen?: () => boolean;
@@ -233,6 +234,16 @@ export class HudOverlay {
     }
   }
 
+  public hasInternalModalOpen(): boolean {
+    return Boolean(
+      this.isCreditsOpen ||
+        this.activeCombatReportModalId ||
+        this.isInventoryOpen ||
+        this.isCharacterOpen ||
+        this.game.activeDialogue
+    );
+  }
+
   public handleGlobalKey(e: {
     key?: string;
     code?: string;
@@ -260,6 +271,14 @@ export class HudOverlay {
     if (e.key === 'Escape' && this.game.pendingCombatConfirmation) {
       this.game.cancelPendingCombat();
       this.render();
+      return;
+    }
+    if (this.isCreditsOpen || this.activeCombatReportModalId) {
+      if (e.key === 'Escape') {
+        this.isCreditsOpen = false;
+        this.activeCombatReportModalId = null;
+        this.render();
+      }
       return;
     }
     if (
@@ -3023,6 +3042,7 @@ export class HudOverlay {
           this.render();
         } else if (action === 'toggle-stealth') {
           this.game.toggleStealth();
+          this.options.onStealthToggled?.(this.game.isStealthActive);
           this.render();
         } else if (action === 'toggle-combat-advanced') {
           this.toggleCombatAdvanced();
@@ -3196,6 +3216,7 @@ export class HudOverlay {
         const targetId = btn.dataset.combatTarget;
         if (targetId) {
           this.game.combatState.selectedTargetId = targetId;
+          this.options.onCombatTargetSelected?.(targetId);
           this.render();
         }
       });

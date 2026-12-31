@@ -157,12 +157,16 @@ export function clampCameraOffsetToMapBounds(
 export function isOutdoorMap(map: {
   id?: string;
   name?: string;
+  locationType?: string;
   width: number;
   height: number;
   tiles: { terrain: TileTerrainType }[][];
   props: { kind: PropKind }[];
 }): boolean {
   const idAndName = `${map.id ?? ''} ${map.name ?? ''}`.toLowerCase();
+  if (/(nora|kopalni|krypt|wodociag|piwnic|komor|jaskini|loch|podziem|crypt|sewer|cellar|mine|cave)/.test(idAndName)) {
+    return false;
+  }
   if (isExplicitOutdoorMapHint(idAndName)) {
     return true;
   }

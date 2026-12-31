@@ -8,6 +8,9 @@ export interface AmbientFaunaPropLike {
   kind: string;
   x: number;
   y: number;
+  sizeX?: number;
+  sizeY?: number;
+  blocksMovement?: boolean;
 }
 
 export interface AmbientFaunaTileLike {
@@ -80,7 +83,18 @@ export function velocityToDir8(vx: number, vy: number): number {
 function isTileWalkable(map: AmbientFaunaMapLike, tx: number, ty: number): boolean {
   if (tx < 1 || ty < 1 || tx >= map.width - 1 || ty >= map.height - 1) return false;
   const tile = map.tiles[ty]?.[tx];
-  return Boolean(tile && tile.walkable !== false);
+  if (!tile || tile.walkable === false) return false;
+  if (map.props) {
+    for (const p of map.props) {
+      if (!p.blocksMovement) continue;
+      const sx = p.sizeX ?? 1;
+      const sy = p.sizeY ?? 1;
+      if (tx >= p.x && tx < p.x + sx && ty >= p.y && ty < p.y + sy) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 const VILLAGE_PROP_KINDS = new Set([
@@ -93,7 +107,17 @@ const VILLAGE_PROP_KINDS = new Set([
   'wagon',
   'stall',
   'smithy',
-  'tavern'
+  'tavern',
+  'slavic_cottage',
+  'slavic_well',
+  'market_stall',
+  'wattle_fence',
+  'slavic_shrine',
+  'watermill_wheel',
+  'watchtower',
+  'training_dummy',
+  'smithy_anvil',
+  'wooden_table'
 ]);
 
 const FOREST_PROP_KINDS = new Set([
@@ -103,7 +127,13 @@ const FOREST_PROP_KINDS = new Set([
   'birch',
   'bush',
   'stump',
-  'fallen_log'
+  'fallen_log',
+  'pine_tree',
+  'ancient_oak',
+  'dead_tree',
+  'berry_bush',
+  'wildflower_patch',
+  'tree_stump'
 ]);
 
 /**

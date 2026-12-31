@@ -4325,7 +4325,8 @@ export class IsoSceneView {
         {
           width: this.game.map.width,
           height: this.game.map.height,
-          tiles: this.game.map.tiles
+          tiles: this.game.map.tiles,
+          props: this.game.map.props
         },
         {
           timeOfDay: this.timeOfDay,
