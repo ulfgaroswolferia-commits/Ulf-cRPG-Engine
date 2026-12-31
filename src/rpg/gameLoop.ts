@@ -200,14 +200,14 @@ export interface CombatQuickBeltSlot {
 }
 
 const DIR8_VECTORS: Record<Direction8, { x: number; y: number }> = {
-  0: { x: 0, y: 1 },
-  1: { x: -Math.SQRT1_2, y: Math.SQRT1_2 },
-  2: { x: -1, y: 0 },
-  3: { x: -Math.SQRT1_2, y: -Math.SQRT1_2 },
-  4: { x: 0, y: -1 },
-  5: { x: Math.SQRT1_2, y: -Math.SQRT1_2 },
-  6: { x: 1, y: 0 },
-  7: { x: Math.SQRT1_2, y: Math.SQRT1_2 }
+  0: { x: 0, y: -1 },
+  1: { x: Math.SQRT1_2, y: -Math.SQRT1_2 },
+  2: { x: 1, y: 0 },
+  3: { x: Math.SQRT1_2, y: Math.SQRT1_2 },
+  4: { x: 0, y: 1 },
+  5: { x: -Math.SQRT1_2, y: Math.SQRT1_2 },
+  6: { x: -1, y: 0 },
+  7: { x: -Math.SQRT1_2, y: -Math.SQRT1_2 }
 };
 
 export function direction8ToVector(dir: Direction8): { x: number; y: number } {
@@ -2172,6 +2172,11 @@ export class CrpgGameState {
       .map((id) => this.npcs.find((n) => n.id === id))
       .filter((n): n is ActorEntity => Boolean(n && n.combat?.isHostile && n.combat.isAlive));
 
+    if (livingEnemies.length === 0) {
+      this.clearCombatRuntimeOnVictory();
+      return;
+    }
+
     if (!asyncSequence) {
       this.isSequentialEnemyTurnActive = false;
       this.pendingEnemyCombatTurnIds = [];
@@ -2262,7 +2267,7 @@ export class CrpgGameState {
     attacksThisTurn: number
   ): EnemyAiAttackDecision {
     const ec = enemy.combat;
-    if (!ec || attacksThisTurn >= 2) {
+    if (!ec || !ec.isAlive || attacksThisTurn >= 2) {
       return { kind: 'stop' };
     }
     const maxRange = eSnap.derived.weaponProfile.maxRange;
@@ -2685,7 +2690,7 @@ export class CrpgGameState {
       attacksMade++;
       this.currentEnemyAttacksThisTurn = attacksMade;
       this.executeEnemyDecision(enemy, decision);
-      if (!this.combatState.active || this.player.combat!.hp <= 0) {
+      if (!this.combatState.active || this.player.combat!.hp <= 0 || !enemy.combat?.isAlive) {
         return;
       }
     }
@@ -3759,6 +3764,7 @@ export class CrpgGameState {
         const dist = Math.hypot(this.player.tileX - npc.tileX, this.player.tileY - npc.tileY);
         const aggroDist = npc.combat.aggroRadius || 3.5;
         if (this.isStealthActive) {
+          npc.aggroReactionTimer = undefined;
           const coneRange = Math.min(5.5, aggroDist + 1.5);
           if (
             isTileInEnemyVisionCone(npc, this.player.tileX, this.player.tileY, coneRange) &&
@@ -3806,7 +3812,7 @@ export class CrpgGameState {
               break;
             }
           }
-        } else if (npc.aggroReactionTimer !== undefined && dist > aggroDist + 0.5) {
+        } else if (npc.aggroReactionTimer !== undefined) {
           npc.aggroReactionTimer = undefined;
         }
       }
